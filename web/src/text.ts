@@ -21,9 +21,16 @@ export const WHITE = '#f2f0ea';
 export const CRIMSON = 'rgb(214, 44, 58)';
 export const DIM = '#8f8a80';
 
-/** Size of prayer text on the display canvas for a given pixel-art scale. */
-export function textSize(scale: number): number {
-  return Math.max(16, Math.round(scale * 9));
+/** The smallest that prayer text is set, in CSS px: what a phone gets. */
+export const MIN_TEXT_CSS_PX = 15;
+
+/**
+ * Size of prayer text on the display canvas (device px) for a given pixel-art scale: nine
+ * base pixels high, but never so small on a dense screen (`dpr` device px to a CSS px) that
+ * it cannot be read.
+ */
+export function textSize(scale: number, dpr = 1): number {
+  return Math.max(16, Math.round(scale * 9), Math.round(MIN_TEXT_CSS_PX * dpr));
 }
 
 export function font(px: number, weight = 500): string {
@@ -42,6 +49,8 @@ export async function loadFont(): Promise<void> {
   } catch {
     // Fall back to Georgia.
   }
+  // Whatever was drawn before the face came was drawn in another, and so was its glow.
+  forgetHalos();
 }
 
 export interface Rect {
@@ -82,24 +91,100 @@ export function plainText(ctx: CanvasRenderingContext2D, text: string, x: number
   ctx.globalAlpha = 1;
 }
 
+/** The glow round gold words: two soft shadows of them in gold, one close and one wide (blur in px, for words 14 px high). */
+const HALOS = [
+  { blur: 5, alpha: 0.55 },
+  { blur: 13, alpha: 0.3 },
+] as const;
+
+/**
+ * A glow is a blur, and a blur is the costliest thing the viewer draws: far more than the
+ * words it surrounds, and on a phone's dense screen over many more pixels. But the words are
+ * the same from one frame to the next (a name, a title, a line of prayer until its next letter
+ * is typed), and so is their glow. So each is drawn once, on a canvas of its own, and kept: a
+ * frame lays the kept glow down and writes the words over it.
+ */
+interface Halo {
+  /** Each glow, and where its canvas goes from the place the words are written. */
+  layers: { canvas: HTMLCanvasElement; dx: number; dy: number }[];
+}
+/** The glows kept, the most lately used last; and canvases of glows no longer kept, to use again. */
+const halos = new Map<string, Halo>();
+const HALOS_KEPT = 16;
+const spareCanvases: HTMLCanvasElement[] = [];
+
+function retire(halo: Halo) {
+  for (const { canvas } of halo.layers) {
+    // (A canvas let go still holds its memory until the browser gets round to it, unless emptied.)
+    if (spareCanvases.length < 8) spareCanvases.push(canvas);
+    else canvas.width = canvas.height = 0;
+  }
+}
+
+/** Drop every kept glow: their words would now be drawn differently. */
+export function forgetHalos() {
+  for (const halo of halos.values()) retire(halo);
+  halos.clear();
+}
+
+/** The glow of `text` as `ctx` would now write it (its font and baseline), `px` high. */
+function haloOf(ctx: CanvasRenderingContext2D, text: string, px: number): Halo {
+  const key = `${ctx.font}\n${ctx.textBaseline}\n${text}`;
+  const kept = halos.get(key);
+  if (kept) {
+    halos.delete(key);
+    halos.set(key, kept);
+    return kept;
+  }
+  const m = ctx.measureText(text);
+  const left = Math.ceil(Math.max(0, m.actualBoundingBoxLeft));
+  const right = Math.ceil(Math.max(m.width, m.actualBoundingBoxRight));
+  const up = Math.ceil(m.actualBoundingBoxAscent);
+  const down = Math.ceil(m.actualBoundingBoxDescent);
+  const layers = HALOS.map(({ blur, alpha }) => {
+    const spread = (blur * px) / 14;
+    // A blur reaches about one and a half times its size.
+    const pad = Math.ceil(spread * 1.5) + 2;
+    const canvas = spareCanvases.pop() ?? document.createElement('canvas');
+    canvas.width = left + right + 2 * pad;
+    canvas.height = up + down + 2 * pad;
+    const g = canvas.getContext('2d')!;
+    g.font = ctx.font;
+    g.textBaseline = ctx.textBaseline;
+    g.fillStyle = GOLD;
+    g.shadowColor = `rgba(222, 180, 89, ${alpha})`;
+    g.shadowBlur = spread;
+    // Only the shadow is wanted: the words are written off the canvas, and their shadow is
+    // thrown back onto it.
+    const away = canvas.width + pad;
+    g.shadowOffsetX = away;
+    g.fillText(text, pad + left - away, pad + up);
+    return { canvas, dx: -(pad + left), dy: -(pad + up) };
+  });
+  const halo = { layers };
+  halos.set(key, halo);
+  if (halos.size > HALOS_KEPT) {
+    const [oldest, gone] = halos.entries().next().value!;
+    halos.delete(oldest);
+    retire(gone);
+  }
+  return halo;
+}
+
 /**
  * Gold text with the TuringOS shimmer. `left` and `width` describe the whole block the text
  * belongs to, so the band sweeps across the full line even while it is still being typed.
  */
 export function goldText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, px: number, now: number, left: number, width: number, alpha = 1) {
+  if (!text) return;
   ctx.save();
   ctx.globalAlpha = alpha;
-  // Halo: 0 0 5px gold at 55%, then 0 0 13px gold at 30%.
-  const dpr = px / 14;
+  // Halo: 0 0 5px gold at 55%, then 0 0 13px gold at 30%, each under the words in gold.
   ctx.fillStyle = GOLD;
-  ctx.shadowColor = 'rgba(222, 180, 89, 0.55)';
-  ctx.shadowBlur = 5 * dpr;
-  ctx.fillText(text, x, y);
-  ctx.shadowColor = 'rgba(222, 180, 89, 0.30)';
-  ctx.shadowBlur = 13 * dpr;
-  ctx.fillText(text, x, y);
-  ctx.shadowBlur = 0;
-  ctx.shadowColor = 'transparent';
+  for (const { canvas, dx, dy } of haloOf(ctx, text, px).layers) {
+    ctx.drawImage(canvas, x + dx, y + dy);
+    ctx.fillText(text, x, y);
+  }
   // The sheen: a band twice the block's width, sweeping right to left (100deg), 34%–66% wide.
   const period = Math.max(width, 120) * 2;
   const phase = (now % SHIMMER_MS) / SHIMMER_MS;
@@ -135,7 +220,7 @@ export function placeLine(ctx: CanvasRenderingContext2D, full: string, cx: numbe
   let w = ctx.measureText(full).width;
   const room = ctx.canvas.width - px * 2;
   if (w > room) {
-    px = Math.max(10, Math.floor((px * room) / w));
+    px = Math.max(10, Math.round(px * 0.55), Math.floor((px * room) / w));
     ctx.font = prayerFont(px, own);
     w = ctx.measureText(full).width;
   }
@@ -166,6 +251,18 @@ export function drawLine(ctx: CanvasRenderingContext2D, r: Rect & { px: number }
 // ---------------------------------------------------------------------------
 
 export type TagStyle = 'own' | 'plain' | 'marked';
+
+/**
+ * Where to centre something `w` wide that belongs at `cx`, so that none of it is off a display
+ * `displayW` wide: moved in from the edge by no more than it must be, to stand `margin` clear
+ * of it. Something whose own place is off the display is left there.
+ */
+export function keepOnDisplay(cx: number, w: number, displayW: number, margin = 0): number {
+  if (cx < 0 || cx > displayW) return cx;
+  const half = w / 2 + margin;
+  if (2 * half >= displayW) return displayW / 2;
+  return Math.max(half, Math.min(displayW - half, cx));
+}
 
 export function measureTag(ctx: CanvasRenderingContext2D, x: number, y: number, text: string, px: number): Rect {
   ctx.save();
@@ -209,7 +306,11 @@ export function hoverText(ctx: CanvasRenderingContext2D, x: number, y: number, t
   const h = lh * (lines.length + 1 + (footer ? 1 : 0)) + px;
   const w = Math.max(...lines.map((l) => ctx.measureText(l).width), ctx.measureText(title).width, footer ? ctx.measureText(footer).width : 0);
   const left = Math.max(px, Math.min(ctx.canvas.width - w - px, x + px * 1.5));
-  const top = Math.max(px, Math.min(ctx.canvas.height - h - px, y - h / 2));
+  // Beside the pointer; or, where the screen has no room beside it (a phone), above it, so
+  // that the words do not cover what they describe.
+  const beside = left >= x + px * 0.5;
+  const above = y - h - px * 0.8;
+  const top = Math.max(px, Math.min(ctx.canvas.height - h - px, beside ? y - h / 2 : above >= px ? above : y + px * 1.6));
   ctx.textBaseline = 'top';
   ctx.font = font(px, 700);
   plainText(ctx, title, left, top, px, WHITE, 1);
@@ -222,13 +323,15 @@ export function hoverText(ctx: CanvasRenderingContext2D, x: number, y: number, t
 /**
  * A title in shimmering gold over the middle of the screen, with a line beneath it in
  * gold: "Indulgence" as you arrive, "Ite, missa est" as you leave. Written over the scene,
- * with only a soft shadow behind the words so they read.
+ * with only a soft shadow behind the words so they read. On a narrow screen the title is set
+ * smaller if it must be to fit, and the line beneath is broken over as many lines as it needs.
  */
 export function titleOver(ctx: CanvasRenderingContext2D, alpha: number, title: string, subtitle: string, now: number) {
   if (alpha <= 0) return;
   const { width: w, height: h } = ctx.canvas;
-  const px = Math.max(32, Math.round(Math.min(w, h) / 8.5));
+  let px = Math.max(32, Math.round(Math.min(w, h) / 8.5));
   const spx = Math.max(16, Math.round(px * 0.36));
+  const room = w - spx * 2;
   const cy = Math.round(h * 0.42);
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -246,10 +349,17 @@ export function titleOver(ctx: CanvasRenderingContext2D, alpha: number, title: s
   ctx.save();
   ctx.textBaseline = 'middle';
   ctx.font = font(px, 600);
-  const tw = ctx.measureText(title).width;
+  let tw = ctx.measureText(title).width;
+  if (tw > room) {
+    px = Math.max(spx, Math.floor((px * room) / tw));
+    ctx.font = font(px, 600);
+    tw = ctx.measureText(title).width;
+  }
   goldText(ctx, title, Math.round(w / 2 - tw / 2), cy, px, now, w / 2 - tw / 2, tw, alpha);
   ctx.font = font(spx, 500);
-  const sw = ctx.measureText(subtitle).width;
-  goldText(ctx, subtitle, Math.round(w / 2 - sw / 2), Math.round(cy + px * 0.82), spx, now, w / 2 - sw / 2, sw, alpha * 0.95);
+  wrap(ctx, subtitle, room).forEach((line, i) => {
+    const sw = ctx.measureText(line).width;
+    goldText(ctx, line, Math.round(w / 2 - sw / 2), Math.round(cy + px * 0.82 + i * spx * 1.3), spx, now, w / 2 - sw / 2, sw, alpha * 0.95);
+  });
   ctx.restore();
 }

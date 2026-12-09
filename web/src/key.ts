@@ -1,7 +1,8 @@
 // The key: a small panel at the top right listing your mutuals who are in the cathedral
 // with you. Clicking a name picks that priest out: a crimson outline round its figure and
 // its name written over its head in crimson, until it is clicked again. On the livestream it
-// lists everyone, as many as fit, and nothing is clickable.
+// lists everyone, as many as fit, and nothing is clickable. On a narrow screen, where a
+// votive stand is drawn at the top right beside the altar, it sits at the bottom right instead.
 
 import { CRIMSON, DIM, WHITE, font, plainText, type Rect } from './text';
 
@@ -51,14 +52,15 @@ export function keyRowCentre(displayW: number, px: number, i: number): { x: numb
 
 /**
  * Draw the key; returns the whole panel and its clickable rows. `emptyText` is written when
- * there is no one to list, and `more`, if any, as a last row: "and 3 more".
+ * there is no one to list, and `more`, if any, as a last row: "and 3 more". With `bottom`
+ * (display px from the top), the panel ends there instead of hanging from the top margin.
  */
 export function drawKey(
   ctx: CanvasRenderingContext2D,
   entries: KeyEntry[],
   px: number,
   hovered: bigint | undefined,
-  opts: { emptyText?: string; more?: number } = {},
+  opts: { emptyText?: string; more?: number; bottom?: number } = {},
 ): { panel: Rect; rows: KeyRow[] } {
   const m = keyMetrics(ctx.canvas.width, px);
   const box = Math.max(5, Math.round(px * 0.42));
@@ -79,19 +81,21 @@ export function drawKey(
   const w = Math.ceil(inner + m.pad * 2);
   const h = m.firstRow - m.top + Math.max(1, entries.length + (more > 0 ? 1 : 0)) * m.rowH + Math.round(m.pad * 0.6);
   const left = m.right - w;
+  const top = opts.bottom === undefined ? m.top : Math.max(m.top, Math.round(opts.bottom - h));
+  const firstRow = top + m.firstRow - m.top;
 
   // A dark, thinly ruled panel.
   ctx.fillStyle = 'rgba(6, 6, 6, 0.74)';
-  ctx.fillRect(left, m.top, w, h);
+  ctx.fillRect(left, top, w, h);
   ctx.strokeStyle = 'rgba(160, 154, 142, 0.38)';
   ctx.lineWidth = 1;
-  ctx.strokeRect(left + 0.5, m.top + 0.5, w - 1, h - 1);
+  ctx.strokeRect(left + 0.5, top + 0.5, w - 1, h - 1);
 
   ctx.textBaseline = 'top';
   ctx.font = font(m.titlePx, 600);
-  plainText(ctx, TITLE, left + m.pad, m.top + m.pad, m.titlePx, DIM, 1);
+  plainText(ctx, TITLE, left + m.pad, top + m.pad, m.titlePx, DIM, 1);
   ctx.strokeStyle = 'rgba(160, 154, 142, 0.25)';
-  const rule = m.firstRow - Math.round(m.titlePx * 0.45);
+  const rule = firstRow - Math.round(m.titlePx * 0.45);
   ctx.beginPath();
   ctx.moveTo(left + m.pad, rule + 0.5);
   ctx.lineTo(left + w - m.pad, rule + 0.5);
@@ -100,15 +104,15 @@ export function drawKey(
   const rows: KeyRow[] = [];
   if (empty) {
     ctx.font = font(px, 500);
-    plainText(ctx, emptyText, left + m.pad, m.firstRow + Math.round((m.rowH - px) / 2), px, DIM, 0.8);
+    plainText(ctx, emptyText, left + m.pad, firstRow + Math.round((m.rowH - px) / 2), px, DIM, 0.8);
   }
   if (more > 0) {
     ctx.font = font(px, 500);
-    const y = m.firstRow + entries.length * m.rowH;
+    const y = firstRow + entries.length * m.rowH;
     plainText(ctx, moreText, left + m.pad + box + gap, y + Math.round((m.rowH - px) / 2), px, DIM, 0.8);
   }
   entries.forEach((e, i) => {
-    const y = m.firstRow + i * m.rowH;
+    const y = firstRow + i * m.rowH;
     const ty = y + Math.round((m.rowH - px) / 2);
     const bx = left + m.pad;
     const by = y + Math.round((m.rowH - box) / 2);
@@ -126,5 +130,5 @@ export function drawKey(
     rows.push({ id: e.id, rect: { x: left, y, w, h: m.rowH } });
   });
   ctx.restore();
-  return { panel: { x: left, y: m.top, w, h }, rows };
+  return { panel: { x: left, y: top, w, h }, rows };
 }

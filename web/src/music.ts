@@ -78,7 +78,10 @@ interface Nave {
 function buildNave(audio: HTMLAudioElement): Nave | null {
   if (typeof AudioContext === 'undefined') return null;
   try {
-    const ctx = new AudioContext();
+    // Nothing here answers to the moment: it is music, heard a fraction of a second late just
+    // as well. Told so, a browser hands the sound over in larger pieces and less often, which
+    // costs a phone less and leaves it less likely to stumble while the page is busy.
+    const ctx = new AudioContext({ latencyHint: 'playback' });
     const out = new GainNode(ctx, { gain: 0 });
     const dry = new GainNode(ctx, { gain: DRY });
     const reverb = new ConvolverNode(ctx, { disableNormalization: true });

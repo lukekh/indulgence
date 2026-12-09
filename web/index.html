@@ -4,6 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
+    <!-- A phone's browser bars take the cathedral's dark, not white. -->
+    <meta name="theme-color" content="#0a0909" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; connect-src 'self' https: wss: http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:*; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'" />
     <!-- 'unsafe-eval': the SpacetimeDB SDK compiles (de)serialisers from the schema with Function(). -->
     <title>Indulgence</title>
@@ -38,26 +40,38 @@
         --crimson: rgb(214, 44, 58);
         --face: 'Grenze Gotisch', Georgia, 'Times New Roman', serif;
       }
-      html, body { margin: 0; height: 100%; overflow: hidden; background: var(--ink); color: var(--dim); font: 16px/1.5 var(--face); }
-      /* The cathedral fills the whole window. */
-      #view { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+      html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: var(--ink); color: var(--dim); font: 16px/1.5 var(--face); -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+      /* The cathedral fills the whole window: on a phone, the part of it its browser's bars
+         leave (which 100vh overshoots). Taps and drags on it are the viewer's own (main.ts),
+         so the browser is left only the pinch that zooms the page. */
+      #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: pinch-zoom; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+      /* Beneath it, the cathedral itself: a canvas with one pixel for each pixel of its art,
+         which the page scales up, each pixel a hard-edged square. main.ts gives it its size and
+         its place, and moves it when the view is dragged; what is written over the cathedral
+         is on #view, in the screen's own pixels. */
+      #nave { position: fixed; inset: 0; overflow: hidden; contain: strict; pointer-events: none; }
+      #scene { position: absolute; left: 0; top: 0; display: block; transform-origin: 0 0; will-change: transform; image-rendering: crisp-edges; image-rendering: pixelated; }
 
       /* A few words in the bottom left, written over the scene like everything else. */
-      #notices { position: fixed; left: 14px; bottom: 10px; display: flex; align-items: baseline; gap: 9px; font-size: 17px; text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.9); }
+      #notices { position: fixed; left: 14px; bottom: 10px; max-width: calc(100% - 28px); display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 9px; font-size: 17px; text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.9); }
       #music-wrap { display: flex; align-items: baseline; gap: 9px; }
       #music-wrap[hidden] { display: none; }
       #notices .sep, dialog .sep { color: var(--gold); opacity: 0.8; font-size: 0.8em; }
-      button.link { all: unset; cursor: pointer; color: var(--dim); font: inherit; font-weight: 600; letter-spacing: 0.01em; }
-      button.link:hover, button.link:focus-visible { color: var(--crimson); }
+      /* Each word is taller to the touch than it looks, for a finger. */
+      button.link { all: unset; cursor: pointer; color: var(--dim); font: inherit; font-weight: 600; letter-spacing: 0.01em; padding: 9px 3px; margin: -9px -3px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+      button.link:focus-visible, button.link:active { color: var(--crimson); }
       button.link[aria-pressed='true'] { color: var(--gold); }
-      button.link[aria-pressed='true']:hover { color: var(--crimson); }
+      /* Only where there is a mouse to be under: a finger would leave the word lit after it. */
+      @media (hover: hover) {
+        button.link:hover, button.link[aria-pressed='true']:hover { color: var(--crimson); }
+      }
 
       /* The livestream (#stream=…, for OBS): the cathedral alone, with its music but no buttons. */
       body.stream #notices, body.stream #landing, body.stream dialog { display: none !important; }
       body.stream { cursor: none; }
 
       /* The welcome for a visitor without a link, over a bay of the cathedral. */
-      #landing { position: fixed; left: 50%; top: 47%; transform: translate(-50%, -50%); width: min(620px, calc(100vw - 24px)); max-height: calc(100vh - 84px); box-sizing: border-box; overflow-y: auto; padding: 22px 26px 16px; border: 1px solid rgba(160, 154, 142, 0.38); background: rgba(8, 8, 8, 0.86); color: var(--text); font: 18px/1.5 var(--face); text-align: center; }
+      #landing { position: fixed; left: 50%; top: 47%; transform: translate(-50%, -50%); width: min(620px, calc(100vw - 24px)); max-height: calc(100vh - 84px); max-height: calc(100dvh - 84px); box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; padding: 22px 26px 16px; border: 1px solid rgba(160, 154, 142, 0.38); background: rgba(8, 8, 8, 0.86); color: var(--text); font: 18px/1.5 var(--face); text-align: center; }
       #landing[hidden] { display: none; }
       #landing h1 { margin: 2px 0 0; font-size: clamp(44px, 9vw, 68px); line-height: 1.05; font-weight: 600; color: var(--gold); text-shadow: 0 0 6px rgba(222, 180, 89, 0.55), 0 0 16px rgba(222, 180, 89, 0.3); }
       #landing .motto { margin: 2px 0 14px; font-size: clamp(19px, 3.6vw, 24px); font-weight: 500; color: var(--gold); text-shadow: 0 0 6px rgba(222, 180, 89, 0.45); }
@@ -65,38 +79,44 @@
       #landing .alt { margin: 12px 0 0; }
       #landing .alt[hidden] { display: none; }
       #landing .alt summary { cursor: pointer; color: var(--dim); font-size: 16px; font-weight: 600; list-style-position: inside; }
-      #landing .alt summary:hover, #landing .alt summary:focus-visible, #landing .alt[open] summary { color: var(--agent, var(--gold)); }
+      #landing .alt summary:focus-visible, #landing .alt[open] summary { color: var(--agent, var(--gold)); }
       #landing .where { color: var(--agent, var(--gold)); }
       #landing .small { color: var(--dim); font-size: 16px; margin-top: 14px; }
       #landing a { color: var(--text); text-decoration-color: rgba(222, 180, 89, 0.6); }
-      #landing a:hover { color: var(--crimson); }
+      #landing a:active { color: var(--crimson); }
       #landing .tabs { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 6px; margin: 0 0 6px; border-bottom: 1px solid rgba(160, 154, 142, 0.22); }
-      #landing .tab { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px 7px; color: var(--dim); font: inherit; font-size: 17px; font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+      #landing .tab { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px 7px; color: var(--dim); font: inherit; font-size: 17px; font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
       #landing .tab svg { width: 17px; height: 17px; fill: currentColor; flex: none; }
       /* Each tab lights up in its own agent's colour (--tab, set by landing.ts): under the mouse, and when chosen. */
-      #landing .tab:hover, #landing .tab:focus-visible { color: var(--tab, var(--gold)); }
+      #landing .tab:focus-visible { color: var(--tab, var(--gold)); }
       #landing .tab[aria-selected='true'] { color: var(--tab, var(--gold)); border-bottom-color: var(--tab, var(--gold)); }
       /* Command blocks: each line is a button that copies itself. */
       #landing .cmd { display: flex; flex-direction: column; text-align: left; border: 1px solid rgba(160, 154, 142, 0.26); background: rgba(255, 255, 255, 0.035); padding: 5px 0; }
-      #landing .line { all: unset; cursor: copy; display: flex; align-items: baseline; gap: 12px; padding: 4px 12px; color: var(--text); }
+      #landing .line { all: unset; cursor: copy; display: flex; align-items: baseline; gap: 12px; padding: 4px 12px; color: var(--text); touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
       #landing .line code { flex: 1; min-width: 0; font-family: 'SFMono-Regular', Consolas, Menlo, monospace; font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
       #landing .line .mark { flex: none; width: 1ch; font-family: 'SFMono-Regular', Consolas, Menlo, monospace; font-size: 13.5px; line-height: 1.5; color: rgba(160, 154, 142, 0.55); user-select: none; margin-right: -4px; }
       #landing .line .note { flex: none; font-size: 14px; color: var(--gold); min-width: 0; }
-      #landing .line:hover, #landing .line:focus-visible { background: rgba(222, 180, 89, 0.09); color: var(--gold); }
+      #landing .line:focus-visible, #landing .line:active { background: rgba(222, 180, 89, 0.09); color: var(--gold); }
       #landing .line.done { color: var(--gold); }
+      @media (hover: hover) {
+        #landing .alt summary:hover { color: var(--agent, var(--gold)); }
+        #landing a:hover { color: var(--crimson); }
+        #landing .tab:hover { color: var(--tab, var(--gold)); }
+        #landing .line:hover { background: rgba(222, 180, 89, 0.09); color: var(--gold); }
+      }
 
       /* The notices: a panel drawn over the cathedral, which stays in view behind it. */
-      dialog { width: min(680px, calc(100vw - 32px)); max-height: min(78vh, 760px); box-sizing: border-box; padding: 0; border: 1px solid rgba(160, 154, 142, 0.38); background: rgba(8, 8, 8, 0.9); color: var(--text); font: 17px/1.55 var(--face); overflow: hidden; }
+      dialog { width: min(680px, calc(100vw - 32px)); max-height: min(78vh, 760px); max-height: min(78dvh, 760px); box-sizing: border-box; padding: 0; border: 1px solid rgba(160, 154, 142, 0.38); background: rgba(8, 8, 8, 0.9); color: var(--text); font: 17px/1.55 var(--face); overflow: hidden; }
       dialog[open] { display: flex; flex-direction: column; }
       dialog::backdrop { background: rgba(0, 0, 0, 0.4); }
       dialog header { display: flex; align-items: baseline; gap: 18px; padding: 18px 22px 12px; border-bottom: 1px solid rgba(160, 154, 142, 0.22); }
       dialog h2 { margin: 0; flex: 1; font-size: 28px; font-weight: 600; color: var(--gold); text-shadow: 0 0 6px rgba(222, 180, 89, 0.45); }
       dialog .langs { display: flex; gap: 8px; align-items: baseline; font-size: 16px; }
-      dialog .body { overflow-y: auto; padding: 6px 22px 20px; }
+      dialog .body { overflow-y: auto; overscroll-behavior: contain; padding: 6px 22px 20px; }
       dialog .body p { margin: 12px 0; }
       dialog .body b { color: var(--gold); font-weight: 600; }
       dialog .body a { color: var(--text); text-decoration-color: rgba(222, 180, 89, 0.6); }
-      dialog .body a:hover { color: var(--crimson); }
+      dialog .body a:active { color: var(--crimson); }
       dialog .body code { font-family: 'SFMono-Regular', Consolas, Menlo, monospace; font-size: 0.82em; color: var(--text); }
       dialog .body .small { color: var(--dim); font-size: 15px; }
       /* The maker's line: a signature, like "fecit" on an old painting. */
@@ -104,10 +124,53 @@
       dialog .body .epigraph { margin: 14px 0 16px; font-size: 20px; font-weight: 500; line-height: 1.35; color: var(--gold); text-shadow: 0 0 6px rgba(222, 180, 89, 0.35); }
       dialog .body .maker { font-size: 21px; margin: 16px 0 18px; }
       dialog .body .maker a { color: var(--gold); text-decoration: none; text-shadow: 0 0 6px rgba(222, 180, 89, 0.35); }
-      dialog .body .maker a:hover { color: var(--crimson); }
+      dialog .body .maker a:active { color: var(--crimson); }
+      @media (hover: hover) {
+        dialog .body a:hover, dialog .body .maker a:hover { color: var(--crimson); }
+      }
+
+      /* A phone held upright. The cathedral is drawn larger there than the screen is wide
+         (view.ts), and everything written over it makes room. */
+      @media (max-width: 640px) {
+        #notices { left: 12px; bottom: 8px; max-width: calc(100% - 24px); font-size: clamp(14px, 4.4vw, 17px); gap: 0 7px; }
+        #music-wrap { gap: 7px; }
+
+        /* The welcome is a sheet over the lower part of the nave, where the pews are empty.
+           It begins below the last row of seats (--seats-end, set by main.ts), so the altar
+           and the priests at prayer stay in view above it, and it scrolls. The notices are
+           its foot. */
+        #landing { left: 0; top: clamp(170px, calc(var(--seats-end, 40vh) + 6px), 46%); bottom: 44px; transform: none; width: auto; max-height: none; padding: 12px 16px 14px; border-width: 1px 0 0; background: rgba(8, 8, 8, 0.92); font-size: 17px; }
+        #landing h1 { margin: 0; font-size: clamp(36px, 11.5vw, 48px); }
+        #landing .motto { margin: 0 0 8px; font-size: 19px; }
+        #landing p { margin: 9px 0; }
+        /* The four agents side by side, each mark over its name. */
+        #landing .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; }
+        #landing .tab { flex-direction: column; justify-content: center; gap: 2px; padding: 6px 0 5px; font-size: clamp(13px, 3.9vw, 15.5px); }
+        #landing .line { padding: 9px 10px; gap: 9px; }
+        #landing .line code, #landing .line .mark { font-size: 12.5px; }
+        #landing .alt summary { padding: 6px 0; }
+        body.welcome #notices { left: 0; right: 0; bottom: 0; height: 44px; max-width: none; box-sizing: border-box; flex-wrap: nowrap; align-items: center; justify-content: center; background: rgba(8, 8, 8, 0.92); border-top: 1px solid rgba(160, 154, 142, 0.22); text-shadow: none; }
+
+        dialog { width: calc(100vw - 20px); max-width: none; max-height: 84vh; max-height: 84dvh; font-size: 16.5px; }
+        dialog header { flex-wrap: wrap; gap: 2px 14px; padding: 13px 16px 10px; }
+        dialog h2 { font-size: 25px; }
+        dialog .body { padding: 2px 16px 16px; }
+      }
+
+      /* A phone on its side: wide enough, but with little height to spare. */
+      @media (max-height: 520px) and (min-width: 641px) {
+        #landing { top: 8px; bottom: 44px; transform: translateX(-50%); width: min(600px, calc(100vw - 24px)); max-height: none; padding: 10px 22px 12px; font-size: 17px; }
+        #landing h1 { margin: 0; font-size: 38px; }
+        #landing .motto { margin: 0 0 6px; font-size: 18px; }
+        #landing p { margin: 8px 0; }
+        dialog { max-height: calc(100vh - 28px); max-height: calc(100dvh - 28px); }
+        dialog header { padding: 10px 20px 8px; }
+        dialog h2 { font-size: 24px; }
+      }
     </style>
   </head>
   <body>
+    <div id="nave" aria-hidden="true"><canvas id="scene"></canvas></div>
     <canvas id="view" aria-label="An endless cathedral where priests pray in Latin"></canvas>
 
     <!-- For a visitor who came without a link: what this is and how to send a priest in. -->
