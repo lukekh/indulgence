@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { blur, designFor, dominantGlass, inLancet, lightThrough, rasterise, saturate, DESIGNS, GLASS, type Rgb } from '../src/glass';
+import { blur, designFor, dominantGlass, inLancet, lightThrough, rasterise, saturate, windowSeed, COOL_DESIGNS, COOL_GLASS, DESIGNS, GLASS, type GlassName, type Rgb, type WindowDesign } from '../src/glass';
 
 /** Samples of a design on a grid over its window, (u, v) → glass. */
 function samples(rows = 180, cols = 60): { u: number; v: number }[] {
@@ -74,17 +74,76 @@ describe('the window designs', () => {
     expect(new Set(DESIGNS.map(signature)).size).toBe(DESIGNS.length);
   });
 
-  it('are chosen by a hash of the bay, its wall and the pool: never the same twice in a bay', () => {
+  it('are chosen by a hash of the bay: never the same twice running, and every one before any comes round again', () => {
+    const n = DESIGNS.length;
     for (let bay = -300; bay <= 300; bay++) {
-      for (const fromLeft of [true, false]) {
-        expect(designFor(bay, fromLeft, 0)).toBe(designFor(bay, fromLeft, 0));
-        expect(designFor(bay, fromLeft, 1)).not.toBe(designFor(bay, fromLeft, 0));
+      const seen = new Set<WindowDesign>();
+      for (let k = 0; k < n; k++) {
+        const d = designFor(bay, k);
+        expect(designFor(bay, k)).toBe(d);
+        expect(designFor(bay, k + 1)).not.toBe(d);
+        seen.add(d);
       }
+      expect(seen.size).toBe(n);
+      expect(designFor(bay, n)).toBe(designFor(bay, 0));
+      expect(designFor(bay, 7 * n + 3)).toBe(designFor(bay, 3));
     }
+  });
+
+  it('begin with a different window from bay to bay, by a seed hashed from the bay', () => {
+    const seeds = new Set<number>();
+    const firsts = new Set<string>();
+    for (let bay = -200; bay <= 200; bay++) {
+      const seed = windowSeed(bay);
+      expect(Number.isInteger(seed) && seed >= 0).toBe(true);
+      expect(windowSeed(bay)).toBe(seed);
+      seeds.add(seed);
+      firsts.add(designFor(bay, 0).name.replace(', in blue', ''));
+    }
+    expect(seeds.size).toBe(401);
+    expect(firsts.size).toBe(DESIGNS.length);
   });
 
   it('give each ray of light the glass that fills its part of the window', () => {
     for (const d of DESIGNS) for (const [u0, u1] of [[0, 0.25], [0.5, 0.75]]) expect(palette).toContain(dominantGlass(d, u0!, u1!));
+  });
+});
+
+describe("the odd bays' windows", () => {
+  const names = Object.keys(GLASS) as GlassName[];
+  const nameOf = new Map<Rgb, GlassName>(names.map((n) => [GLASS[n], n]));
+
+  it('are the same designs, lead for lead, each piece in its own cool glass', () => {
+    expect(COOL_DESIGNS).toHaveLength(DESIGNS.length);
+    DESIGNS.forEach((warm, i) => {
+      const cold = COOL_DESIGNS[i]!;
+      expect(cold.name).toBe(`${warm.name}, in blue`);
+      for (const { u, v } of samples(60, 20)) {
+        const c = warm.glass(u, v);
+        expect(cold.glass(u, v)).toBe(c && COOL_GLASS[nameOf.get(c)!]);
+      }
+      expect(lightThrough(cold)).toBeCloseTo(lightThrough(warm), 5);
+    });
+  });
+
+  it('are blue and purple: every glass is bluest, and none is a warm one', () => {
+    const cool = Object.values(COOL_GLASS);
+    expect(new Set(cool.map((c) => c.join())).size).toBe(names.length);
+    for (const [r, g, b] of cool) {
+      expect(b).toBeGreaterThan(r);
+      expect(b).toBeGreaterThan(g);
+    }
+    for (const c of cool) expect(Object.values(GLASS).map((w) => w.join())).not.toContain(c.join());
+  });
+
+  it('light the odd bays, and the warm glass the even: the columns alternate', () => {
+    for (let bay = -40; bay <= 40; bay++) {
+      for (let k = 0; k < 6; k++) expect(bay % 2 === 0 ? DESIGNS : COOL_DESIGNS).toContain(designFor(bay, k));
+    }
+  });
+
+  it('give each ray of light a cool glass', () => {
+    for (const d of COOL_DESIGNS) for (const [u0, u1] of [[0, 0.25], [0.5, 0.75]]) expect(Object.values(COOL_GLASS)).toContain(dominantGlass(d, u0!, u1!));
   });
 });
 

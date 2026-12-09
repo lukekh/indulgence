@@ -1,17 +1,17 @@
 // Asset sheets for review, drawn by the viewer's own code: the cathedral, the altar, the
 // pews, a votive stand, the stained-glass windows and every priest. Each shows the asset as
-// it looks in game (candlelit and dithered) above the same thing raw (flat greys, before
+// it looks in game (candlelit and dithered) above the same thing raw (flat colours, before
 // lighting and the dither). render-assets.ts saves each sheet as a JPEG.
 
 import { C, seatPos, type CandleName, type VestmentName } from '../../shared/constants';
 import { bayCentreX, cameraFor, project, sortDrawables, unproject, viewportFor, visibleTiles, LAYER, type Camera, type Drawable, type Viewport } from '../../web/src/view';
-import { AMBIENT, COL, GLOW_BEAM_ALPHA, GLOW_FLOOR_ALPHA, applyLighting, applyRays, candleDrawable, candleFlame, drawFixedFlames, drawFlame, drawGlows, drawRays, drawStatic, fixedLights, furniture, glowsAround, windowLightAt, type CandleView, type Glow, type Light } from '../../web/src/scene';
-import { DESIGNS, GLASS, LANCET_LENGTH, rasterise, toBytes, type WindowDesign } from '../../web/src/glass';
+import { AMBIENT, COL, GLOW_BEAM_ALPHA, GLOW_FLOOR_ALPHA, applyLighting, applyRays, candleDrawable, candleFlame, candleSpots, drawFixedFlames, drawFlame, drawGlows, drawRays, drawStatic, fixedLights, furniture, glowsIn, windowLightAt, type CandleView, type Glow, type Light } from '../../web/src/scene';
+import { COOL_DESIGNS, DESIGNS, GLASS, LANCET_LENGTH, rasterise, toBytes, type WindowDesign } from '../../web/src/glass';
 import { ditherFrame } from '../../web/src/dither';
-import { PriestSprites, VESTMENTS, type Side } from '../../web/src/sprites';
+import { PriestSprites, VESTMENTS } from '../../web/src/sprites';
 import { renderFrame, renderStand, standSeed, FRAME, STAND_H, STAND_W, type StandCandle } from '../../web/src/stand';
 import { FACE, loadFont } from '../../web/src/text';
-import type { Dir, Pose } from '../../web/src/motion';
+import type { Dir, Pose, StandSpot } from '../../web/src/motion';
 
 /** A fixed moment, so flames and shafts of light are the same on every run. */
 const NOW = 1_000_000;
@@ -41,15 +41,18 @@ interface People {
 /** Changes the windows of the pools of light in view (for showing one design in place). */
 type Windows = (glows: Glow[]) => Glow[];
 
-/** The window light as the viewer draws it, or with its windows changed by `windows`. */
-function windowLight(rctx: CanvasRenderingContext2D, vp: Viewport, cam: Camera, windows?: Windows): Glow[] {
+/**
+ * The window light as the viewer draws it, or with its windows changed by `windows`; and onto
+ * `lift`, if given, how much it brightens what it falls on.
+ */
+function windowLight(rctx: CanvasRenderingContext2D, vp: Viewport, cam: Camera, windows?: Windows, lift?: CanvasRenderingContext2D): Glow[] {
   const { baseW: w, baseH: h } = vp;
   const { x0, x1 } = visibleTiles(cam, vp);
-  if (!windows) return drawRays(rctx, cam, x0, x1, w, h);
+  if (!windows) return drawRays(rctx, cam, x0, x1, w, h, lift);
   const [, yBottom] = unproject(cam, w / 2, h);
-  const glows = windows(glowsAround(cam.bay, x0, x1, yBottom));
+  const glows = windows(glowsIn(x0, x1, yBottom));
   rctx.clearRect(0, 0, w, h);
-  drawGlows(rctx, cam, glows);
+  drawGlows(rctx, cam, glows, lift);
   return glows;
 }
 
@@ -60,7 +63,9 @@ function nave(vp: Viewport, cam: Camera, candles: CandleView[], raw: boolean, pe
   const { x0, x1, yMax } = visibleTiles(cam, vp);
   drawStatic(ctx, cam, x0, x1, yMax, w, h);
   const drawables: Drawable[] = furniture(cam, x0, x1, yMax);
-  for (const c of candles) drawables.push(candleDrawable(cam, c, NOW, false));
+  // Each candle on every copy of its stand, as the viewer draws it.
+  const spots: [CandleView, StandSpot][] = candles.flatMap((c) => candleSpots(cam, c, yMax).map((spot): [CandleView, StandSpot] => [c, spot]));
+  for (const [c, spot] of spots) drawables.push(candleDrawable(cam, c, NOW, false, spot));
   for (const f of people?.figures ?? []) {
     const [fx, fy] = project(cam, f.pose.x, f.pose.y);
     drawables.push({
@@ -73,26 +78,27 @@ function nave(vp: Viewport, cam: Camera, candles: CandleView[], raw: boolean, pe
   for (const d of sortDrawables(drawables)) d.draw(ctx);
   if (!raw) {
     const lights: Light[] = fixedLights(cam, x0, x1, yMax);
-    for (const c of candles) {
-      const [fx, fy] = candleFlame(cam, c);
+    for (const [c, spot] of spots) {
+      const [fx, fy] = candleFlame(cam, c, spot);
       lights.push({ x: fx, y: fy, r: 30, power: 0.5 });
     }
-    applyLighting(ctx, w, h, lights, AMBIENT);
-    ditherFrame(ctx, w, h);
+    // The window light brightens what it falls on before the dither, and colours it after.
     const rays = canvas(w, h);
-    const glows = windowLight(ctx2d(rays), vp, cam, windows);
+    const lift = canvas(w, h);
+    const glows = windowLight(ctx2d(rays), vp, cam, windows, ctx2d(lift));
+    applyLighting(ctx, w, h, lights, AMBIENT, lift);
+    ditherFrame(ctx, w, h);
     applyRays(ctx, rays);
     if (people?.rim) {
       for (const f of people.figures) {
         const [fx, fy] = project(cam, f.pose.x, f.pose.y);
-        const side: Side = Math.floor(f.pose.x / C.BAY_W) <= cam.bay ? 'left' : 'right';
-        people.sprites.litSide(ctx, f.name, f.pose, fx, fy, side, windowLightAt(glows, f.pose.x, f.pose.y));
+        people.sprites.litSide(ctx, f.name, f.pose, fx, fy, 'left', windowLightAt(glows, f.pose.x, f.pose.y));
       }
     }
   }
   drawFixedFlames(ctx, cam, x0, x1, yMax, NOW);
-  candles.forEach((c, i) => {
-    const [fx, fy] = candleFlame(cam, c);
+  spots.forEach(([c, spot], i) => {
+    const [fx, fy] = candleFlame(cam, c, spot);
     drawFlame(ctx, fx, fy, NOW, i);
   });
   return base;
@@ -228,7 +234,7 @@ function naveSheet(title: string, subtitle: string, tiles: { x0: number; x1: num
   const r = { x: ax, y: top, w: bx - ax, h: by - top };
   return sheet(title, subtitle, [
     { label: `in game: candlelit and dithered (${k}×)`, src: nave(vp, cam, candles, false), ...r, k },
-    { label: `raw: flat greys before lighting and the dither (${k}×)`, src: nave(vp, cam, candles, true), ...r, k },
+    { label: `raw: flat colours before lighting and the dither (${k}×)`, src: nave(vp, cam, candles, true), ...r, k },
   ]);
 }
 
@@ -410,33 +416,36 @@ async function main() {
   const cam = cameraFor(bayCentreX(C.AISLE_CENTRE_X), vp);
   const full = { x: 0, y: 0, w: vp.baseW, h: vp.baseH, k: vp.scale };
   add('cathedral', sheet('The cathedral', `In game, empty, as on a 1440 × 900 screen (${vp.scale}×). The view repeats without end in every direction.`, [{ label: 'candlelit and dithered', src: nave(vp, cam, [], false), ...full }]));
-  add('cathedral-raw', sheet('The cathedral, raw', `The same view before lighting and the dither (${vp.scale}×).`, [{ label: 'flat greys', src: nave(vp, cam, [], true), ...full }]));
+  add('cathedral-raw', sheet('The cathedral, raw', `The same view before lighting and the dither (${vp.scale}×).`, [{ label: 'flat colours', src: nave(vp, cam, [], true), ...full }]));
 
   // The window light, as it falls around your bay.
   add(
     'window-light',
-    sheet('Window light', `Dim, diffuse pools 3–4 rows deep: two down your column of pews with 5 rows between, one in each column beside it. ${Math.round(GLOW_FLOOR_ALPHA * 100)}% opacity on the floor, ${Math.round(GLOW_BEAM_ALPHA * 100)}% in the rays.`, [
+    sheet('Window light', `Dim, diffuse pools 3–4 rows deep, again and again down every column of pews with 5 rows between; the odd columns' lie half a period up, in blue and purple glass. ${Math.round(GLOW_FLOOR_ALPHA * 100)}% opacity on the floor, a quarter of that in the wide halo round each pool, ${Math.round(GLOW_BEAM_ALPHA * 100)}% in the rays.`, [
       { label: `in game (${vp.scale}×)`, src: nave(vp, cam, [], false), ...full },
       { label: `the light alone, at 5× its real opacity (${vp.scale}×)`, src: lightOnly(vp, cam, 5), ...full },
     ]),
   );
 
-  // The stained glass: each window as designed, then as its light lies on the floor of your
-  // bay (in the upper pool, the only one lit here), in game and on its own.
+  // The stained glass: each window as designed (in the warm glass of the even bays, then the
+  // cool glass of the odd), then as its light lies on the floor of your bay (in the first
+  // pool, the only one lit here), in game and on its own.
   const { x0: vx0, x1: vx1 } = visibleTiles(cam, vp);
-  const pool = glowsAround(cam.bay, vx0, vx1, unproject(cam, vp.baseW / 2, vp.baseH)[1]).find((g) => g.bay === cam.bay)!;
+  const pool = glowsIn(vx0, vx1, unproject(cam, vp.baseW / 2, vp.baseH)[1]).find((g) => g.bay === cam.bay)!;
   const only = (design: WindowDesign): Windows => () => [{ ...pool, design }];
   const [px0, py0] = project(cam, pool.x0 - 2.5, pool.y0 - 1.5);
   const [px1, py1] = project(cam, pool.x1 + 0.5, pool.y1 + 1.5);
   const poolCrop: Rect = { x: px0, y: py0, w: px1 - px0, h: py1 - py0 };
   const rows: WindowDesign[][] = [];
-  for (let i = 0; i < DESIGNS.length; i += LANCETS_PER_ROW) rows.push(DESIGNS.slice(i, i + LANCETS_PER_ROW));
+  const everyWindow = [...DESIGNS, ...COOL_DESIGNS];
+  for (let i = 0; i < everyWindow.length; i += LANCETS_PER_ROW) rows.push(everyWindow.slice(i, i + LANCETS_PER_ROW));
+  const subject = (d: WindowDesign) => SUBJECTS[d.name.replace(', in blue', '')];
   add(
     'stained-glass',
-    sheet('The stained glass', `Each pool of window light is the image of a pointed lancet, one of ${DESIGNS.length} designs chosen by a hash of its bay and wall. On the floor it lies on its side, sill toward its window, blurred and at ${Math.round(GLOW_FLOOR_ALPHA * 100)}% opacity (see stained-glass-floor.jpg).`, rows.map((row, r) => {
+    sheet('The stained glass', `Each pool of window light is the image of a pointed lancet, one of ${DESIGNS.length} designs chosen by a hash of its bay: in red, amber and green in the even bays, in blue and purple in the odd. On the floor it lies on its side, sill toward its window, blurred and at ${Math.round(GLOW_FLOOR_ALPHA * 100)}% opacity (see stained-glass-floor.jpg).`, rows.map((row, r) => {
       const strip = lancets(row);
       return {
-        label: r === 0 ? 'as designed: leads, a border of small panes, iron saddle bars (3×)' : '',
+        label: r === 0 ? 'the even bays: leads, a border of small panes, iron saddle bars (3×)' : r === DESIGNS.length / LANCETS_PER_ROW ? 'the odd bays: the same windows in blue and purple glass (3×)' : '',
         src: strip,
         x: 0,
         y: 0,
@@ -450,9 +459,9 @@ async function main() {
   add(
     'stained-glass-floor',
     sheet('The stained glass on the floor', 'Each window as its light lies on the floor of your bay: in game, candlelit and dithered, and its light alone at 5× its real strength.', [
-      ...DESIGNS.map((d) => {
+      ...everyWindow.map((d) => {
         const both = beside([pair(nave(vp, cam, [], false, undefined, only(d)), [poolCrop]), pair(lightOnly(vp, cam, 5, only(d)), [poolCrop])]);
-        return { label: `${d.name}, ${SUBJECTS[d.name]}: in game, and its light alone at 5× (2×)`, src: both, x: 0, y: 0, w: both.width, h: both.height, k: 2 };
+        return { label: `${d.name}, ${subject(d)}: in game, and its light alone at 5× (2×)`, src: both, x: 0, y: 0, w: both.width, h: both.height, k: 2 };
       }),
     ]),
   );
@@ -477,6 +486,11 @@ async function main() {
   const stands = (raw: boolean) => pair(nave(vp, cam, candles, raw), [standCrop(0), standCrop(1)]);
   const standsIn = stands(false);
   const standsRaw = stands(true);
+  // The same two stands as a phone shows them: beside the altar, facing down the nave.
+  const phoneVp = viewportFor(1170, 1992, 3);
+  const phoneCam = cameraFor(bayCentreX(C.AISLE_CENTRE_X), phoneVp);
+  const altarCrop: Rect = { x: 0, y: 0, w: phoneVp.baseW, h: project(phoneCam, 0, C.ROW_Y[0]!)[1] };
+  const altarStands = nave(phoneVp, phoneCam, candles, false);
   // The stand close up: candles of every size at every stage of burning, and one not yet lit.
   const HOUR = 3_600_000;
   const burn: Record<CandleName, number> = { taper: 24, votive: 36, pillar: 48, paschal: 72 };
@@ -513,9 +527,10 @@ async function main() {
 
   add(
     'votive-stand',
-    sheet('The votive stands', 'Four iron tiers in each arcade, with tapers, votives, pillars and paschal candles, stepping up away from your column of pews: left of it (facing right) and right of it (facing left).', [
+    sheet('The votive stands', 'Four iron tiers, with tapers, votives, pillars and paschal candles. Each arcade has its stand again and again down its length, stepping up away from your column of pews: left of it (facing right) and right of it (facing left). A narrow screen also has the two beside the altar, facing down the nave.', [
       { label: 'in game: candlelit and dithered (4×)', src: standsIn, x: 0, y: 0, w: standsIn.width, h: standsIn.height, k: 4 },
-      { label: 'raw: flat greys before lighting and the dither (4×)', src: standsRaw, x: 0, y: 0, w: standsRaw.width, h: standsRaw.height, k: 4 },
+      { label: 'raw: flat colours before lighting and the dither (4×)', src: standsRaw, x: 0, y: 0, w: standsRaw.width, h: standsRaw.height, k: 4 },
+      { label: 'on a phone, beside the altar: the same candles, slot for slot (3×)', src: altarStands, ...altarCrop, k: 3 },
     ]),
   );
 
@@ -549,19 +564,20 @@ async function main() {
   lineup.push({ caption: 'thurifer', draw: (ctx, fx, fy) => void sprites.drawThurifer(ctx, pose('right', 'walk'), fx - 4, fy, { swing: 0.6 }) });
   add('priests', figureSheet('The clergy', 'Friar, priest, bishop and cardinal by spend tier, and the thurifer.', lineup, 4));
 
-  // The windows lighting the side of each figure that faces them (the left, in your bay).
+  // The windows lighting the side of each figure that faces them, the left: every row of
+  // seats, the last two of which lie in this bay's first pool of light.
   const kneelers: People['figures'] = [];
-  for (let row = 0; row <= 6; row++) {
+  for (let row = 0; row < C.ROW_Y.length; row++) {
     const seats: [number, number][] = row % 2 ? [[1, 0], [1, 3], [1, 6], [0, 2]] : [[1, 1], [1, 5], [0, 0], [0, 5]];
     seats.forEach(([half, seat], i) => {
       const [x, y] = seatPos(0, row, half, seat);
       kneelers.push({ name: VESTMENTS[(row + i) % VESTMENTS.length]!, pose: { x, y, dir: 'up', action: 'kneel', t: 0, alpha: 1 } });
     });
   }
-  kneelers.push({ name: 'friar', pose: { x: C.SIDE_AISLE_X[1]!, y: 12, dir: 'up', action: 'walk', t: 0.4, alpha: 1 } });
+  kneelers.push({ name: 'friar', pose: { x: C.SIDE_AISLE_X[1]!, y: 20, dir: 'up', action: 'walk', t: 0.4, alpha: 1 } });
   kneelers.push({ name: 'priest', pose: { x: 11.5, y: 13, dir: 'right', action: 'walk', t: 0.2, alpha: 1 } });
   const [rx0, ry0] = project(cam, C.ARCADE_X[1]! - 0.5, C.ROW_Y[0]! - 1.5);
-  const [rx1, ry1] = project(cam, C.BAY_W + 0.5, C.ROW_Y[6]! + 0.8);
+  const [rx1, ry1] = project(cam, C.BAY_W + 0.5, C.ROW_Y.at(-1)! + 4);
   const pews = { x: rx0, y: ry0 - 30, w: rx1 - rx0, h: ry1 - ry0 + 30, k: 3 };
   const closeUps = [
     ...VESTMENTS.map((v) => ({ caption: v, name: v, pose: pose('up', 'kneel') })),
@@ -572,7 +588,7 @@ async function main() {
   const caps = closeUps.map((f, i) => ({ x: i * CELL_W + CELL_W / 2, text: f.caption }));
   add(
     'window-rim',
-    sheet('Window light on the priests', 'The side of each figure facing the windows (the left, in your bay) catches their light: a faint pale edge everywhere, and the glass colour in a pool of light.', [
+    sheet('Window light on the priests', 'The side of each figure facing the windows (the left) catches their light: a faint pale edge everywhere, and the glass colour in a pool of light.', [
       { label: 'in game, with the window light on their sides (3×)', src: nave(vp, cam, [], false, { sprites, figures: kneelers, rim: true }), ...pews },
       { label: 'the same without it, for comparison (3×)', src: nave(vp, cam, [], false, { sprites, figures: kneelers, rim: false }), ...pews },
       { label: 'close up, without window light (6×)', src: rimStrip(sprites, closeUps, 'none'), x: 0, y: 0, w: cw, h: CELL_H, k: 6, captions: caps },

@@ -124,6 +124,8 @@ export async function startCathedral(o: CathedralOptions) {
   store.attach(stdb);
 
   const acct = (id: number) => ({ ghHash: keys.ghHash(id), viewerSub: keys.viewerSub(id) });
+  /** An account as the gate stores it: GitHub mutuals only, in no other network, and not public. */
+  const account = (id: number) => ({ ...acct(id), networkChecks: [] as string[], public: false });
   const liveFriends = o.video ? VIDEO_LIVE_FRIENDS : LIVE_FRIENDS;
   const candleFriends = o.video ? VIDEO_CANDLE_FRIENDS : CANDLE_FRIENDS;
   const yourPrayers = o.video ? VIDEO_YOUR_PRAYERS : YOUR_PRAYERS;
@@ -133,18 +135,18 @@ export async function startCathedral(o: CathedralOptions) {
   // Accounts. You are mutuals with every friend. In the GIF the live friends know each other;
   // in the video they don't, so they are seated apart (mutuals sit within a few tiles of
   // each other) and the words over each priest have room.
-  await store.upsertAccount({ ...acct(YOU), ghLogin: o.youLogin, ghName: '', labelMode: 'Username', mutualHashes: friendIds.map((id) => keys.ghHash(id)) });
+  await store.upsertAccount({ ...account(YOU), ghLogin: o.youLogin, ghName: '', labelMode: 'Username', mutualHashes: friendIds.map((id) => keys.ghHash(id)) });
   for (const f of [...liveFriends, ...candleFriends]) {
     if (o.video) {
-      await store.upsertAccount({ ...acct(f.id), ghLogin: f.name, ghName: '', labelMode: 'Username', mutualHashes: [keys.ghHash(YOU)] });
+      await store.upsertAccount({ ...account(f.id), ghLogin: f.name, ghName: '', labelMode: 'Username', mutualHashes: [keys.ghHash(YOU)] });
       continue;
     }
     const mutuals = [YOU, ...(liveIds.includes(f.id) ? liveIds.filter((x) => x !== f.id) : [])];
-    await store.upsertAccount({ ...acct(f.id), ghLogin: f.name.toLowerCase(), ghName: f.name, labelMode: 'FullName', mutualHashes: mutuals.map((id) => keys.ghHash(id)) });
+    await store.upsertAccount({ ...account(f.id), ghLogin: f.name.toLowerCase(), ghName: f.name, labelMode: 'FullName', mutualHashes: mutuals.map((id) => keys.ghHash(id)) });
   }
   for (let i = 0; i < o.strangers; i++) {
     const login = o.video ? (VIDEO_HANDLES[i % VIDEO_HANDLES.length] ?? `pilgrim${i}`) : `pilgrim${i}`;
-    await store.upsertAccount({ ...acct(100 + i), ghLogin: login, ghName: '', labelMode: 'Username', mutualHashes: [] });
+    await store.upsertAccount({ ...account(100 + i), ghLogin: login, ghName: '', labelMode: 'Username', mutualHashes: [] });
   }
 
   const live: { id: number; sessionId: string; tier: 'subagent' | 'in_session' }[] = [];

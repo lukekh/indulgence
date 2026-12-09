@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { slotPoint } from '../src/motion';
+import { altarSlotPoint, slotPoint } from '../src/motion';
 import { standFacesLeft } from '../src/view';
 import { C } from '../../shared/constants';
 import { closeUpMirrored, mirrorX, CLOSE_UP, heightAt, meltProfile, remaining, slotFoot, slotHit, standSeed, STAND_H, STAND_W, standPlacement, type StandCandle } from '../src/stand';
@@ -96,6 +96,19 @@ describe('the close-up lines up with the nave', () => {
       // Looking left from your pews the altar is on your right; looking right, on your left.
       const altarOnRight = arcade <= cam.bay;
       expect(across(0, mirrored) > across(9, mirrored)).toBe(altarOnRight);
+    }
+  });
+
+  it('shows the stands beside the altar as they stand there: slot for slot, left to right', () => {
+    for (const arcade of [0, 1]) {
+      const facesLeft = standFacesLeft(cam, arcade);
+      const mirrored = closeUpMirrored(facesLeft);
+      // Face on in the nave as in the close-up: what is further right in one is in the other.
+      const nave = (slot: number) => altarSlotPoint(arcade, slot, facesLeft).x;
+      for (const [a, b] of [[0, 9], [3, 4], [10, 19]] as const) expect(across(a, mirrored) > across(b, mirrored)).toBe(nave(a) > nave(b));
+      // And a higher tier is further back and higher up, as it is drawn above in the close-up.
+      expect(altarSlotPoint(arcade, 10, facesLeft).y).toBeLessThan(altarSlotPoint(arcade, 0, facesLeft).y);
+      expect(altarSlotPoint(arcade, 10, facesLeft).lift).toBeGreaterThan(altarSlotPoint(arcade, 0, facesLeft).lift);
     }
   });
 

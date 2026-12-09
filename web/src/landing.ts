@@ -243,6 +243,8 @@ export function setUpLanding(gate: string, doc: Document = document): Landing {
   let aside = false;
   const apply = () => {
     panel.hidden = !shown || aside;
+    // For the page's styles: on a phone the notices become the foot of the welcome.
+    doc.body?.classList.toggle('welcome', !panel.hidden);
   };
   return {
     show: () => {

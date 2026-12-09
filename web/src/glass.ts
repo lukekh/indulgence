@@ -5,6 +5,10 @@
 // there, so the floor's glow can be drawn from it (blurred, at low resolution) and the light
 // on a priest standing in it can be read exactly, with no canvas.
 //
+// Every design is glazed twice: in the warm glass of the even bays (DESIGNS) and in the blues
+// and purples of the odd bays (COOL_DESIGNS). Which window is where is hashed from its place
+// (designFor), so the cathedral's windows are the same for everyone, without end.
+//
 // Inside a design, points are in window units: x across (-0.5 … 0.5, one width) and y up
 // from the sill (0) to the apex (LANCET_LENGTH).
 
@@ -29,6 +33,27 @@ export const GLASS = {
   brown: [154, 96, 48] as Rgb,
 };
 export type GlassName = keyof typeof GLASS;
+
+/**
+ * The same glass as the odd bays' glaziers cut it: blues and purples where the even bays
+ * have reds, ambers and greens. Each warm glass has its own cool one, so a design keeps its
+ * drawing and only changes its light. Rubies turn violet and ambers orchid (the red and amber
+ * grounds go purple), greens turn cobalt and azure (the green grounds go blue), and gold
+ * turns to a pale periwinkle. What was already blue or purple moves along, to cyan and to
+ * indigo, so that a robe still stands out from its ground; wood is slate.
+ */
+export const COOL_GLASS: Record<GlassName, Rgb> = {
+  cobalt: [56, 188, 236],
+  azure: [124, 212, 244],
+  ruby: [128, 66, 226],
+  gold: [150, 184, 255],
+  amber: [178, 84, 218],
+  green: [46, 92, 232],
+  leaf: [72, 148, 244],
+  white: [216, 226, 246],
+  purple: [78, 58, 190],
+  brown: [104, 96, 160],
+};
 
 /** The window's length from sill to apex, in widths: about the shape of its pool on the floor. */
 export const LANCET_LENGTH = 3;
@@ -460,7 +485,7 @@ const sacredHeart = lancetWindow('Sacred Heart', [G.ruby, G.amber], leafGround, 
   { shape: union(box(0, 0.4, 0.3, 0.06), box(0, 0.26, 0.2, 0.04)), colour: G.gold },
 ]);
 
-/** Every design a window may have. */
+/** Every design a window may have, in the warm glass of the even bays. */
 export const DESIGNS: WindowDesign[] = [
   agnusDei,
   pentecost,
@@ -479,16 +504,51 @@ export const DESIGNS: WindowDesign[] = [
   sacredHeart,
 ];
 
+const COOL_OF = new Map<Rgb, Rgb>((Object.keys(GLASS) as GlassName[]).map((name) => [GLASS[name], COOL_GLASS[name]]));
+
+/** A design glazed in the cool glass: the same leads, each piece in its warm glass's cool one. */
+function cool(design: WindowDesign): WindowDesign {
+  return {
+    name: `${design.name}, in blue`,
+    glass(u, v) {
+      const c = design.glass(u, v);
+      return c && COOL_OF.get(c);
+    },
+  };
+}
+
+/** The same designs in the blues and purples of the odd bays, in the same order. */
+export const COOL_DESIGNS: WindowDesign[] = DESIGNS.map(cool);
+
 /**
- * The design of a window: the `k`th pool of light in `bay`, from its left- or right-hand
- * wall. The same for every viewer, and a bay's pools never repeat a design.
+ * A bay's own number for its windows, hashed from its place in the row of bays as a votive
+ * stand's is from its arcade (standSeed in stand.ts): its windows are chosen from this.
  */
-export function designFor(bay: number, fromLeft: boolean, k: number): WindowDesign {
+export function windowSeed(bay: number): number {
+  let h = Math.imul(bay ^ 0x7f4a7c15, 0x9e3779b1);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+/** Steps that visit every design before coming back to the first: those with no factor in common with how many there are. */
+const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+const STEPS = DESIGNS.map((_, i) => i).filter((i) => i > 0 && gcd(i, DESIGNS.length) === 1);
+
+/**
+ * The window whose light is the `k`th pool down `bay` (0 is the one nearest the altar). It
+ * is hashed from the bay alone, so it is the same for every viewer, wherever they sit and
+ * however much of the cathedral their screen shows, and the windows go on without end: the
+ * bay's seed picks its first design and a step, and each window down the nave is that many
+ * designs on from the last. So no two next to each other match, and a bay shows every design
+ * before any comes round again. An odd bay's windows are in the cool glass.
+ */
+export function designFor(bay: number, k: number): WindowDesign {
   const n = DESIGNS.length;
-  const seed = bay * 2 + (fromLeft ? 0 : 1);
-  const first = Math.floor(hashInt(seed) * n);
-  const step = 1 + Math.floor(hashInt(seed + 0x51ed27) * (n - 1));
-  return DESIGNS[(first + k * step) % n]!;
+  const seed = windowSeed(bay);
+  const first = seed % n;
+  const step = STEPS[(seed >>> 8) % STEPS.length]!;
+  return (bay & 1 ? COOL_DESIGNS : DESIGNS)[(first + k * step) % n]!;
 }
 
 // ---------------------------------------------------------------------------

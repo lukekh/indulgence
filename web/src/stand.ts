@@ -8,7 +8,7 @@
 
 import { C, type CandleName } from '../../shared/constants';
 import { ditherFrame } from './dither';
-import { applyLighting, drawFlame, COL, type Light } from './scene';
+import { applyLighting, drawFlame, COL, FLAME, type Light } from './scene';
 
 /** Size of the close-up in base pixels. */
 export const STAND_W = 264;
@@ -148,7 +148,7 @@ function oldWax(ctx: CanvasRenderingContext2D, tier: number, y: number) {
     const rows = 1 + chance(tier + 13, k, between ? 2 : 3);
     for (let r = 0; r < rows; r++) {
       const hw = Math.max(1, half - r * 2);
-      ctx.fillStyle = r === rows - 1 && chance(k, tier + 3, 3) === 0 ? COL.wax : COL.pewRail;
+      ctx.fillStyle = r === rows - 1 && chance(k, tier + 3, 3) === 0 ? COL.wax : COL.oldWax;
       ctx.fillRect(Math.round(cx) - hw, y - 1 - r, hw * 2 + 1, 1);
     }
   }
@@ -159,7 +159,7 @@ function oldWax(ctx: CanvasRenderingContext2D, tier: number, y: number) {
     if (x > STAND_W - 20) continue;
     const len = 2 + chance(tier + 31, i, 5) + (chance(tier + 41, i, 4) === 0 ? 5 + chance(i, tier + 9, 6) : 0);
     const wide = chance(tier + 51, i, 3) === 0 ? 2 : 1;
-    ctx.fillStyle = COL.pewRail;
+    ctx.fillStyle = COL.oldWax;
     ctx.fillRect(x, y, wide, len);
     if (len > 7) {
       ctx.fillStyle = COL.ink;
@@ -174,7 +174,7 @@ function oldWax(ctx: CanvasRenderingContext2D, tier: number, y: number) {
     for (let i = 0; i < 12; i++) {
       const x = 24 + i * 19 + chance(i, 77, 11);
       const hw = 1 + chance(i, 78, 4);
-      ctx.fillStyle = COL.pewRail;
+      ctx.fillStyle = COL.oldWax;
       ctx.fillRect(x - hw, STAND_H - 11, hw * 2 + 1, 1);
       if (hw > 2) ctx.fillRect(x - hw + 2, STAND_H - 12, hw * 2 - 3, 1);
     }
@@ -220,7 +220,7 @@ export function renderStand(candles: StandCandle[], now: number, hover?: number,
     ctx.fillRect(16, y, STAND_W - 32, 3);
     ctx.fillStyle = COL.wax;
     ctx.fillRect(16, y, STAND_W - 32, 1);
-    ctx.fillStyle = COL.pewFront;
+    ctx.fillStyle = COL.ironEdge;
     ctx.fillRect(16, y + 6, STAND_W - 32, 1);
     for (const ux of [20, STAND_W - 24]) {
       ctx.fillStyle = COL.column;
@@ -245,7 +245,7 @@ export function renderStand(candles: StandCandle[], now: number, hover?: number,
       // Wax that has run down pools at the foot, wider the longer it has burnt.
       if (lit) {
         const pool = Math.round(spent * (w / 2 + 3));
-        ctx.fillStyle = COL.pewRail;
+        ctx.fillStyle = COL.oldWax;
         ctx.fillRect(left - pool, foot - 1, w + pool * 2, 1);
         if (pool > 2) ctx.fillRect(left - pool + 2, foot - 2, w + pool * 2 - 4, 1);
       }
@@ -255,10 +255,10 @@ export function renderStand(candles: StandCandle[], now: number, hover?: number,
       prof.forEach((d, i) => ctx.fillRect(left + i - 1, top + d - 1, 3, h - d + 1));
       prof.forEach((d, i) => {
         // A rounded body: shade down one side, and a soft rim along the melted top.
-        ctx.fillStyle = w > 3 && i === w - 1 ? COL.altarFront : w > 3 && i === w - 2 ? COL.pewRail : COL.wax;
+        ctx.fillStyle = w > 3 && i === w - 1 ? COL.altarFront : w > 3 && i === w - 2 ? COL.oldWax : COL.wax;
         ctx.fillRect(left + i, top + d, 1, h - d);
         if (w > 3 && lit && h - d > 4 && i > 0 && i < w - 2) {
-          ctx.fillStyle = COL.pewRail;
+          ctx.fillStyle = COL.oldWax;
           ctx.fillRect(left + i, top + d, 1, 1);
         }
       });
@@ -270,7 +270,7 @@ export function renderStand(candles: StandCandle[], now: number, hover?: number,
         if (len > 1) {
           ctx.fillStyle = COL.ink;
           ctx.fillRect(right ? left + w : left - 2, top + prof[edge]! + 1, 2, len + 1);
-          ctx.fillStyle = right ? COL.pewRail : COL.wax;
+          ctx.fillStyle = right ? COL.oldWax : COL.wax;
           ctx.fillRect(right ? left + w : left - 1, top + prof[edge]! + 1, 1, len);
         }
       }
@@ -303,7 +303,7 @@ export function renderStand(candles: StandCandle[], now: number, hover?: number,
   for (const [x, y, seed] of flames) {
     // A taller flame than in the nave: a white core in a pale teardrop.
     const fh = flameHeight(now, seed);
-    ctx.fillStyle = '#d9d6cf';
+    ctx.fillStyle = FLAME;
     ctx.fillRect(x - 1, y - fh + 2, 3, fh - 2);
     ctx.fillRect(x, y - fh, 1, fh + 1);
     drawFlame(ctx, x, y, now, seed);
@@ -475,7 +475,7 @@ export function renderFrame(): HTMLCanvasElement {
 
 /** Whole-pixel scale and place of the close-up on a display of this size, in display px. */
 export function standPlacement(displayW: number, displayH: number): { k: number; x: number; y: number; w: number; h: number } {
-  const k = Math.max(1, Math.floor(Math.min((displayW * 0.86) / (STAND_W + 2 * FRAME), (displayH * 0.76) / (STAND_H + 2 * FRAME))));
+  const k = Math.max(1, Math.floor(Math.min((displayW * 0.96) / (STAND_W + 2 * FRAME), (displayH * 0.76) / (STAND_H + 2 * FRAME))));
   const w = STAND_W * k;
   const h = STAND_H * k;
   return { k, x: Math.round((displayW - w) / 2), y: Math.round((displayH - h) / 2 + displayH * 0.02), w, h };

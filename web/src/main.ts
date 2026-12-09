@@ -1,17 +1,19 @@
 // /indulgence viewer: trades the ticket for a view-only token, subscribes to its field of
 // view and draws the cathedral around its own priest. Opened as `#stream=<key>` it is the
-// livestream instead (stream.ts): the busiest bay, with everyone named.
+// livestream instead (stream.ts): the busiest bay, with everyone named. Opened as `#demo` it
+// is the demo page (demo.ts): one scripted session, with no gate and no database behind it.
 
-import { C, type CandleName, type VestmentName } from '../../shared/constants';
+import { C, seatPos, type CandleName, type VestmentName } from '../../shared/constants';
 import { DbConnection } from './module_bindings';
 import type { Priest, PrayerTick, Candle } from './module_bindings/types';
-import { bayCentreX, cameraFor, project, sortDrawables, standFacesLeft, viewportFor, visibleTiles, LAYER, type Drawable, type Viewport, type Camera } from './view';
-import { candleShown, poseAt, seatedAt, type Action, type PriestPlan, type Pose } from './motion';
-import { AMBIENT, standRect, drawStatic, furniture, candleDrawable, candleFlame, applyLighting, fixedLights, drawFixedFlames, drawFlame, drawRays, applyRays, windowLightAt, type CandleView, type Glow, type Light } from './scene';
-import { ditherFrame } from './dither';
-import { PriestSprites, vestmentName, thuriferHand, thuribleBowl, type Side } from './sprites';
+import { bayCentreX, cameraFor, panLimit, panToKeep, project, sortDrawables, standFacesLeft, unproject, viewportFor, visibleTiles, LAYER, TH, type Drawable, type Viewport, type Camera } from './view';
+import { candleSetDownAt, candleShown, poseAt, seatedAt, type PriestPlan, type Pose, type StandSpot } from './motion';
+import { AMBIENT, standViews, candleSpots, drawStatic, furniture, candleDrawable, candleFlame, addLights, lightBox, lightMap, fixedLights, drawFlame, drawRays, windowLightAt, type CandleView, type Glow, type Light, type StandView } from './scene';
+import { ditherPixels } from './dither';
+import { around, partsToPaint, touches, Damage, type Box } from './damage';
+import { PriestSprites, figureBox, vestmentName, thuriferHand, thuribleBowl, type Side } from './sprites';
 import { thurifersBetween, thuriferX, swing, NPC_LANE_Y, THURIFER_PRAYER } from './npc';
-import { titleOver, cursorNote, drawLine, font, hoverText, loadFont, measureTag, nameTag, overlaps, placeLine, plainText, textSize, CRIMSON, DIM, type Rect, type TagStyle } from './text';
+import { titleOver, cursorNote, drawLine, font, hoverText, keepOnDisplay, loadFont, measureTag, nameTag, overlaps, placeLine, plainText, textSize, CRIMSON, DIM, type Rect, type TagStyle } from './text';
 import { capKey, drawKey, keyCapacity, type KeyEntry, type KeyRow } from './key';
 import { streamKeyFromUrl, siteAddress, leadingBay, Director } from './stream';
 import { setUpNotices } from './notices';
@@ -22,6 +24,7 @@ import { cannedPrayer } from './canned';
 import { ticketFromUrl, loadGrant, saveGrant, clearGrant, redeemTicket, refreshGrant, spectate, broadcastGrant, GATE_URL, type ViewerGrant } from './net';
 import { setUpLanding } from './landing';
 import { congregation, crowds, npcTick, seatKey, type Npc } from './congregation';
+import { demoCathedral, demoFromUrl, demoTimes, DEMO, type Cathedral } from './demo';
 
 const SLOT = C.PACING_SLOT_MS;
 /**
@@ -39,20 +42,60 @@ const RETRY_FOR_MS = 120_000;
 const CONGREGATION = import.meta.env.VITE_CONGREGATION !== 'off';
 /** Strangers nearest you whose (canned) prayers are written over the scene. */
 const STRANGER_PRAYERS = 2;
+/** The windows are in the left-hand wall: that side of every figure catches their light. */
+const WINDOW_SIDE: Side = 'left';
+/** How far off the screen a candle may stand and still be drawn (its light reaches in), base px. */
+const CANDLE_MARGIN_PX = 30;
+/** Where the key ends on a narrow screen, CSS px above the bottom: clear of the notices' one line. */
+const KEY_ABOVE_NOTICES_CSS_PX = 48;
+/** How near a priest a finger must land to pick it out, CSS px: a finger is blunter than a mouse. */
+const FINGER_REACH_CSS_PX = 22;
+/** How far a pointer may wander between going down and coming up and still be a tap, not a drag, CSS px. */
+const TAP_SLOP_CSS_PX = 8;
+/**
+ * On a screen too narrow to show the arcades, the stands are beside the altar, in view. If
+ * you have dragged the view away when your priest leaves for one, the camera goes back with
+ * it: it keeps the priest this far inside the screen, moves no faster than this, and waits
+ * this long after you last dragged the view yourself.
+ */
+const FOLLOW_MARGIN_PX = 0.5 * C.TILE_W_PX;
+const FOLLOW_PX_PER_S = 4 * C.TILE_W_PX;
+const FOLLOW_AFTER_DRAG_MS = 5000;
+/** A width that every dither pattern in the picture repeats in: ours (4 px), and those a browser lays over its gradients. */
+const DITHER_CELL_PX = 16;
 
+// What is written over the cathedral (prayers, names, the key, a stand close up, and the
+// flames, which flicker): drawn afresh every frame, in the screen's own pixels.
 const display = document.getElementById('view') as HTMLCanvasElement;
 const dctx = display.getContext('2d')!;
-const base = document.createElement('canvas');
-const bctx = base.getContext('2d', { willReadFrequently: true })!;
+// The cathedral itself, a pixel of its art to each pixel of this canvas; the page scales it
+// up (index.html). It is not drawn afresh every frame: almost nothing in it moves, so each
+// frame only the parts that have changed are painted again (damage.ts). On a screen too narrow
+// to show the arcades it is as wide as the whole of what a drag can show, and a drag only
+// moves it.
+const nave = document.getElementById('scene') as HTMLCanvasElement;
+const nctx = nave.getContext('2d')!;
+// The scene before the dither: each part is drawn and lit here, then read back, dithered and
+// put on the nave. Reading a canvas back is the one thing here that makes the page wait, so it
+// is done once for each part painted; and this canvas and all that is drawn onto it are kept
+// in ordinary memory, where it waits the least. (The nave's canvas is on the graphics card,
+// which scales it up for nothing.)
+const inMemory = () => document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
+const bctx = inMemory();
 // Floor and back wall never move (the camera is fixed on your seat): drawn once per camera.
-const staticLayer = document.createElement('canvas');
-const sctx = staticLayer.getContext('2d')!;
-let staticKey = '';
-// Coloured light from the vault, kept apart so the dither can tint by it.
-const rayLayer = document.createElement('canvas');
-const rctx = rayLayer.getContext('2d')!;
-let rayKey = '';
-let glows: Glow[] = [];
+const sctx = inMemory();
+// The light that never changes, drawn once per camera like the floor: the nave's own dim
+// light, the windows' and the steady flames'.
+const steadyLight = inMemory();
+// And the light of a part as it is painted, where a votive candle or a thurible burns: the
+// steady light with theirs added. (Each light is drawn whole and in its own place, on a canvas
+// the size of the nave, however small the part: a browser does not draw a gradient quite the
+// same somewhere else or cut short, and the part must match what is round it.)
+const light = inMemory();
+// Coloured light from the vault, laid over the dither: on the graphics card, as the nave is.
+const rctx = document.createElement('canvas').getContext('2d')!;
+// And how much that light brightens what it falls on, for the candlelight pass.
+const lctx = inMemory();
 
 const ms = (t: { microsSinceUnixEpoch: bigint }) => Number(t.microsSinceUnixEpoch / 1000n);
 
@@ -76,7 +119,8 @@ let disconnectedAt: number | undefined;
 
 let grant: ViewerGrant | undefined;
 let skew = 0;
-let conn: DbConnection | undefined;
+/** The cathedral being drawn: a connection to the database, or the demo page's script. */
+let conn: Cathedral | undefined;
 let ownId = 0n;
 let sprites: PriestSprites | undefined;
 let subscribed = false;
@@ -92,6 +136,8 @@ let spectator = false;
 const streamKey = streamKeyFromUrl(location.hash);
 const stream = streamKey !== undefined;
 const director = new Director();
+/** Whether this page is the demo page (`#demo`): a scripted session, played from this page's own clock. */
+const demo = !stream && demoFromUrl(location.hash);
 /** A still of the last frame before the stream moved, faded out over the new bay. */
 const fadeStill = document.createElement('canvas');
 let streamRetrying = false;
@@ -105,8 +151,32 @@ let keyRows: KeyRow[] = [];
 let keyHover: bigint | undefined;
 /** Each priest's prayer being recited and the one before, so a new prayer can take over. */
 const recitals = new Map<bigint, { key: string; cur?: Recital; prev?: Recital }>();
+/**
+ * Where the pointer is, display px: the mouse, or the place a finger last tapped, which stays
+ * as a hover would until the next tap.
+ */
 let mouse: { x: number; y: number } | undefined;
-let hovered: { kind: 'priest'; id: bigint } | { kind: 'candle'; id: bigint } | { kind: 'thurifer'; id: number } | { kind: 'stand'; id: number } | undefined;
+/**
+ * Whether the page was last touched by a finger rather than a mouse. A finger cannot hover,
+ * so a tap opens a stand at once, and the first tap on a priest is its hover.
+ */
+let touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+type Hovered = { kind: 'priest'; id: bigint } | { kind: 'candle'; id: bigint } | { kind: 'thurifer'; id: number } | { kind: 'stand'; id: number };
+let hovered: Hovered | undefined;
+/** What is at a place on the display, as the last frame drew it: a name in the key, or something in the nave. */
+let hitTest: (x: number, y: number) => { key?: bigint; on?: Hovered } = () => ({});
+/**
+ * How far the camera has been dragged to the right of your bay's altar, base px, and how far
+ * it may go either way (panLimit): nowhere, unless the screen is too narrow for the arcades.
+ */
+let pan = 0;
+let panMax = 0;
+let draggedAt = 0;
+/** A pointer that is down on the cathedral: a tap, unless it moves. */
+let drag: { id: number; x: number; y: number; pan: number; moved: boolean } | undefined;
+let lastFrameAt = 0;
+let lastScale = 1;
+let seatsEndSet = -1;
 /** The arcade whose votive stand is open in the close-up, if any, and where it is drawn. */
 let openStand: number | undefined;
 let standPanel: Rect | undefined;
@@ -127,6 +197,7 @@ function closeWith(title: string, subtitle: string) {
 
 async function start() {
   if (stream) return startStream();
+  if (demo) return startDemo();
   // The link's ticket can be redeemed as often as it is opened, until your priest has left.
   const ticket = ticketFromUrl();
   const spritesLoading = PriestSprites.load();
@@ -155,6 +226,23 @@ async function start() {
   ownId = BigInt(grant.priest_id);
   connect(grant);
   setInterval(() => void keepTokenFresh(), 30 * 60_000);
+}
+
+/**
+ * The demo page: a priest comes in as the page opens, and the rest follows from when it will
+ * kneel (demo.ts). Nothing is asked of the gate, and nothing kept from a real visit is touched.
+ */
+async function startDemo() {
+  void loadFont();
+  sprites = await PriestSprites.load();
+  resize();
+  const [x] = seatPos(DEMO.bay, DEMO.row, DEMO.half, DEMO.seat);
+  lastOwnX = x;
+  ownId = DEMO.priestId;
+  const vp = viewportFor(display.width, display.height, window.devicePixelRatio || 1);
+  conn = demoCathedral(demoTimes(now(), entryYFor(bayCentreX(x), vp)), now);
+  subscribed = true;
+  phase = 'live';
 }
 
 /** The livestream: its grant comes from the key in the link, and is asked for until it comes. */
@@ -226,7 +314,7 @@ function connect(g: ViewerGrant) {
   // The livestream may give up on a connection and make another: the old one then has no say.
   let self: DbConnection | undefined;
   const stale = () => self !== undefined && self !== conn;
-  conn = self = DbConnection.builder()
+  const live = DbConnection.builder()
     .withUri(g.uri)
     .withDatabaseName(g.module)
     .withToken(g.token)
@@ -261,8 +349,9 @@ function connect(g: ViewerGrant) {
       } else if (phase === 'loading') closeWith(TITLE, 'Could not reach the cathedral.');
     })
     .build();
+  conn = self = live;
 
-  conn.db.priest.onDelete((_ctx, p) => {
+  live.db.priest.onDelete((_ctx, p) => {
     if (p.priestId === ownId) closeWith(DISMISSAL, endLine(p.candleId));
   });
 
@@ -278,12 +367,12 @@ function connect(g: ViewerGrant) {
         'SELECT * FROM public_label',
         'SELECT * FROM public_prayer',
       ];
-  conn
+  live
     .subscriptionBuilder()
     .onApplied(() => {
       if (stale()) return;
       subscribed = true;
-      if (!spectator && !stream && !conn!.db.priest.priestId.find(ownId)) closeWith(DISMISSAL, 'Your priest has already left.');
+      if (!spectator && !stream && !live.db.priest.priestId.find(ownId)) closeWith(DISMISSAL, 'Your priest has already left.');
     })
     .subscribe([...queries, 'SELECT * FROM viewer_label', 'SELECT * FROM prayer_text']);
 }
@@ -299,23 +388,161 @@ function chooseBay(current: number | undefined): number {
 // Frame
 // ---------------------------------------------------------------------------
 
+type WindowLight = ReturnType<typeof windowLightAt>;
+
 interface PriestView {
   row: Priest;
   pose: Pose;
+  /** Where its feet are, base px. */
   feet: [number, number];
   label?: string;
   /** When it sat down in its pew (it prays only from then on); undefined once leaving. */
   seated?: number;
-  /** One of the standing congregation, not a row in the database. */
+  /** Set for one of the standing congregation, which is not in the database. */
   npc?: Npc;
   /** An NPC too close to a real priest to pray without their words colliding: it only kneels. */
   silent?: boolean;
+  /** For painting the nave: its name there, its vestment, every pixel it may touch (if it is on the canvas at all) and the window light on it. */
+  key: string;
+  v: VestmentName;
+  box?: Box;
+  lit?: WindowLight;
+  /** How it looks (see `figureLook`), if that never changes: the congregation kneels where it is. */
+  look?: string;
+}
+
+type CandleRow = CandleView & { row: Candle };
+/** One of the places a candle is drawn: its name there and its light's, every pixel it may touch, its flame, and every pixel its light reaches. */
+interface CandlePlace {
+  key: string;
+  lightKey: string;
+  spot: StandSpot;
+  hit: Box;
+  flame: [number, number];
+  reach: Box;
+}
+interface CandlePlaces {
+  view: CandleRow;
+  places: CandlePlace[];
+}
+
+/** The light a votive candle casts, and the coals of a thurible. */
+const VOTIVE_LIGHT = { r: 30, power: 0.5 };
+const THURIBLE_LIGHT = { r: 18, power: 0.3 };
+
+// All in the nave that never changes, drawn or worked out once for each camera and kept.
+let sceneKey = '';
+/** The furniture, from the back. */
+let fixtures: Drawable[] = [];
+let stands: StandView[] = [];
+let glows: Glow[] = [];
+/** The steady flames, on the altars and the pew ends: where each is, and the number it flickers by. */
+let steadyFlames: [number, number, number][] = [];
+/** The standing congregation of the bays in view. */
+let kneelers: (PriestView & { npc: Npc; seat: string })[] = [];
+/** Every candle's places, kept for as long as the candle is as it was. */
+let candlePlaces = new Map<bigint, CandlePlaces>();
+/** The window light on each priest where it last was, which is where most of them still are. */
+const lightOn = new Map<bigint, { x: number; y: number; kneels: boolean; lit: WindowLight }>();
+
+/**
+ * The window light on a figure. Where it kneels, that is the light at its seat. While it is on
+ * its feet it is the light at the pixel its feet are drawn on: so the light on it changes when
+ * it is drawn somewhere new, and not between, and it is painted again no more often than that.
+ */
+function lightAt(cam: Camera, pose: Pose, feet: [number, number]): WindowLight {
+  if (pose.action === 'kneel') return windowLightAt(glows, pose.x, pose.y);
+  const [x, y] = unproject(cam, feet[0], feet[1]);
+  return windowLightAt(glows, x, y);
+}
+/** What the nave's picture holds, to tell what has changed in it. */
+const damage = new Damage();
+
+/**
+ * All that a figure's picture depends on besides where it stands: its sprite, the window light
+ * on its side, and whether it is ringed as a friend picked out in the key.
+ */
+function figureLook(v: VestmentName, pose: Pose, lit: WindowLight, ringed: boolean): string {
+  return `${sprites!.look(v, pose)}|${lit ? `${lit.colour}@${lit.strength}` : ''}|${ringed ? 'ringed' : ''}`;
+}
+
+function sameCandle(a: CandleRow, c: Candle): boolean {
+  return a.arcade === c.arcade && a.slot === c.slot && a.size === c.size.tag.toLowerCase() && a.litAt === ms(c.litAt) && a.expiresAt === ms(c.expiresAt) && a.row.label === c.label;
+}
+
+/** A candle and every place it is drawn on the nave's canvas (`whole`), down to yMax. */
+function placesOf(c: Candle, cam: Camera, yMax: number, whole: Box): CandlePlaces {
+  const view: CandleRow = {
+    arcade: c.arcade,
+    slot: c.slot,
+    size: c.size.tag.toLowerCase() as CandleName,
+    litAt: ms(c.litAt),
+    expiresAt: ms(c.expiresAt),
+    row: c,
+  };
+  const places: CandlePlace[] = [];
+  candleSpots(cam, view, yMax).forEach((spot, i) => {
+    const [sx, sy] = project(cam, spot.x, spot.y);
+    if (sx < -CANDLE_MARGIN_PX || sx > whole[2] + CANDLE_MARGIN_PX || sy > whole[3] + CANDLE_MARGIN_PX) return;
+    const flame = candleFlame(cam, view, spot);
+    places.push({
+      key: `c${c.candleId}:${i}`,
+      lightKey: `l${c.candleId}:${i}`,
+      spot,
+      hit: candleDrawable(cam, view, 0, false, spot).hit,
+      flame,
+      reach: lightBox({ x: flame[0], y: flame[1], ...VOTIVE_LIGHT }),
+    });
+  });
+  return { view, places };
+}
+
+/** Whether the nave is shown, and where the page has put it. */
+let naveShown: boolean | undefined;
+let navePlace = { x: NaN, y: NaN, w: 0, h: 0, scale: 0, dpr: 0 };
+
+function showNave(shown: boolean) {
+  if (shown === naveShown) return;
+  nave.style.visibility = shown ? 'visible' : 'hidden';
+  naveShown = shown;
+}
+
+/**
+ * Put the nave's canvas on the page: its top left corner at (x, y) of the screen's own pixels,
+ * and each of its pixels `scale` of them. (`dpr` of those make one of the page's.)
+ */
+function placeNave(x: number, y: number, scale: number, dpr: number) {
+  const at = navePlace;
+  if (at.x === x && at.y === y && at.w === nave.width && at.h === nave.height && at.scale === scale && at.dpr === dpr) return;
+  if (at.w !== nave.width || at.h !== nave.height || at.scale !== scale || at.dpr !== dpr) {
+    nave.style.width = `${(nave.width * scale) / dpr}px`;
+    nave.style.height = `${(nave.height * scale) / dpr}px`;
+  }
+  nave.style.transform = `translate(${x / dpr}px, ${y / dpr}px)`;
+  navePlace = { x, y, w: nave.width, h: nave.height, scale, dpr };
+}
+
+/** A still of what is on the screen: the nave as the page shows it, and what is written over it. */
+function keepStill(still: HTMLCanvasElement) {
+  still.width = display.width;
+  still.height = display.height;
+  const g = still.getContext('2d')!;
+  if (naveShown) {
+    g.imageSmoothingEnabled = false;
+    g.drawImage(nave, navePlace.x, navePlace.y, nave.width * navePlace.scale, nave.height * navePlace.scale);
+  }
+  g.drawImage(display, 0, 0);
 }
 
 /** Names of friends as last known, kept for the key once your own priest is leaving. */
 const knownLabels = new Map<bigint, string>();
 
-function planOf(p: Priest, entryY: number): PriestPlan {
+/** Where priests appear and vanish: just below the bottom of the screen, wherever the camera looks. */
+function entryYFor(centreX: number, vp: Viewport): number {
+  return Math.max(C.ENTRY_Y, visibleTiles(cameraFor(centreX, vp), vp).yMax + 2);
+}
+
+function planOf(p: Priest, entryY: number, atAltar: boolean): PriestPlan {
   let candle: PriestPlan['candle'];
   if (p.state.tag === 'Departing' && p.candleId !== 0n) {
     const c = conn?.db.candle.candleId.find(p.candleId);
@@ -334,6 +561,7 @@ function planOf(p: Priest, entryY: number): PriestPlan {
     since: ms(p.stateSince),
     enteredAt: ms(p.enteredAt),
     candle,
+    atAltar,
     entryY,
   };
 }
@@ -353,29 +581,31 @@ function frame() {
   requestAnimationFrame(frame);
   resize();
   const t = now();
-  const vp: Viewport = viewportFor(display.width, display.height);
+  const dpr = window.devicePixelRatio || 1;
+  const vp: Viewport = viewportFor(display.width, display.height, dpr);
   const { scale, offX, offY, baseW, baseH } = vp;
-  if (base.width !== baseW || base.height !== baseH) {
-    base.width = rayLayer.width = baseW;
-    base.height = rayLayer.height = baseH;
+  lastScale = scale;
+  // Where the last row of seats ends, in CSS px down the page: on a phone the welcome begins
+  // below it (index.html), so that it covers only empty pews.
+  const seatsEnd = Math.round(((C.ROW_Y.at(-1)! * TH + C.VIEW_TOP_PX) * scale + offY) / dpr);
+  if (seatsEnd !== seatsEndSet) {
+    document.documentElement.style.setProperty('--seats-end', `${seatsEnd}px`);
+    seatsEndSet = seatsEnd;
   }
-  const toDisplay = (bx: number, by: number): [number, number] => [offX + bx * scale, offY + by * scale];
-  const textPx = textSize(scale);
+  const sinceFrame = Math.min(250, performance.now() - lastFrameAt);
+  lastFrameAt = performance.now();
+  const textPx = textSize(scale, dpr);
 
-  // The livestream chooses its bay; when it moves, the frame still on the display is kept to
+  // The livestream chooses its bay; when it moves, the frame still on the screen is kept to
   // fade out over the new one.
-  if (stream && conn && subscribed && director.tick(Date.now(), chooseBay)) {
-    fadeStill.width = display.width;
-    fadeStill.height = display.height;
-    fadeStill.getContext('2d')!.drawImage(display, 0, 0);
-  }
+  if (stream && conn && subscribed && director.tick(Date.now(), chooseBay)) keepStill(fadeStill);
 
-  dctx.fillStyle = '#0a0909';
-  dctx.fillRect(0, 0, display.width, display.height);
+  dctx.clearRect(0, 0, display.width, display.height);
 
   // Before there is a cathedral to show, the words are written on the dark.
   const ending = phase === 'closing' || phase === 'closed';
   if (phase === 'no-ticket' || !conn || !subscribed) {
+    showNave(false);
     if (spectator) return; // the welcome carries the title
     if (phase === 'no-ticket' || ending) titleOver(dctx, 1, closingTitle, closingSubtitle, Date.now());
     else titleOver(dctx, 1, TITLE, MOTTO, Date.now());
@@ -390,21 +620,80 @@ function frame() {
   }
   // Your bay's altar at the top centre of the screen (or the busiest bay's, on the
   // livestream); pews run on past the bottom.
-  const cam = cameraFor(bayCentreX(stream ? (director.bay ?? 0) * C.BAY_W : (lastOwnX ?? grant!.px)), vp);
-  const { x0, x1, yMax } = visibleTiles(cam, vp);
-  const entryY = Math.max(C.ENTRY_Y, yMax + 2);
-
-  // --- scene, in grey -------------------------------------------------------------
-  const key = `${cam.ox},${cam.oy},${baseW},${baseH}`;
-  if (key !== staticKey) {
-    staticLayer.width = baseW;
-    staticLayer.height = baseH;
-    drawStatic(sctx, cam, x0, x1, yMax, baseW, baseH);
-    staticKey = key;
+  const centreX = bayCentreX(stream ? (director.bay ?? 0) * C.BAY_W : (lastOwnX ?? grant!.px));
+  // How far down the nave is in view does not change as the camera looks from side to side.
+  const entryY = entryYFor(centreX, vp);
+  // A narrow screen shows the pews and the side aisles, with the votive stands beside the
+  // altar, where its priests light their candles; a drag looks across to the arcades. And
+  // when your priest leaves for its stand, the camera goes back to it.
+  const narrow = panLimit(vp) > 0;
+  panMax = stream ? 0 : panLimit(vp);
+  if (panMax > 0 && own?.state.tag === 'Departing' && own.candleId !== 0n && !drag?.moved && Date.now() - draggedAt > FOLLOW_AFTER_DRAG_MS) {
+    const pose = poseAt(planOf(own, entryY, narrow), t);
+    if (pose.action !== 'gone') {
+      const step = (FOLLOW_PX_PER_S * sinceFrame) / 1000;
+      pan += Math.max(-step, Math.min(step, panToKeep(pose.x, centreX, vp, pan, panMax, FOLLOW_MARGIN_PX) - pan));
+    }
   }
-  bctx.imageSmoothingEnabled = false;
-  bctx.drawImage(staticLayer, 0, 0);
-  const drawables: Drawable[] = furniture(cam, x0, x1, yMax);
+  pan = Math.max(-panMax, Math.min(panMax, pan));
+  // The nave's canvas holds all that the screen can be dragged across: the screen's width, and
+  // as far again as it may be dragged either way. Its camera looks as far left as a drag can
+  // (`lead`), and stays there; the screen shows the part of it that is `shift` pixels in. So
+  // a drag paints nothing: it moves the canvas. From here on, base px are this canvas's.
+  // (The lead is a whole number of the dither's cells, and of the browser's own when it draws
+  // a gradient: the picture is then the same as on a canvas the size of the screen.)
+  const lead = DITHER_CELL_PX * Math.ceil(panMax / DITHER_CELL_PX);
+  const shift = lead + Math.round(pan);
+  const sceneW = baseW + lead + panMax;
+  const cam = cameraFor(centreX, vp, -lead);
+  const { x0, x1, yMax } = visibleTiles(cam, { baseW: sceneW, baseH });
+  const toDisplay = (bx: number, by: number): [number, number] => [offX + (bx - shift) * scale, offY + by * scale];
+  const whole: Box = [0, 0, sceneW, baseH];
+
+  // --- all that never changes, drawn once for each camera --------------------------------
+  const key = `${cam.ox},${cam.oy},${cam.bay},${cam.narrow},${sceneW},${baseH}`;
+  const fresh = key !== sceneKey;
+  if (fresh) {
+    for (const c of [nave, bctx.canvas, sctx.canvas, steadyLight.canvas, light.canvas, rctx.canvas, lctx.canvas]) {
+      c.width = sceneW;
+      c.height = baseH;
+    }
+    drawStatic(sctx, cam, x0, x1, yMax, sceneW, baseH);
+    fixtures = sortDrawables(furniture(cam, x0, x1, yMax).filter((d) => !d.box || touches(d.box, whole)));
+    stands = standViews(cam, x0, x1, yMax);
+    // The window light: it brightens what it falls on before the dither, and is laid over it
+    // in colour afterwards.
+    glows = drawRays(rctx, cam, x0, x1, sceneW, baseH, lctx);
+    const steady = fixedLights(cam, x0, x1, yMax);
+    lightMap(steadyLight, sceneW, baseH, steady, AMBIENT, lctx.canvas);
+    // Each steady flame flickers by its number, counted from the first bay the screen has in
+    // sight when it has not been dragged.
+    const firstBay = (xa: number) => Math.floor(xa / C.BAY_W) - 1;
+    const perBay = steady.length / (Math.floor(x1 / C.BAY_W) + 1 - firstBay(x0) + 1);
+    const before = (firstBay(visibleTiles(cameraFor(centreX, vp), vp).x0) - firstBay(x0)) * perBay;
+    steadyFlames = steady.map((s, i) => [s.x, s.y, i - before]);
+    // The standing congregation, in every bay in view: they kneel where they are.
+    kneelers = [];
+    if (CONGREGATION) {
+      for (let bay = firstBay(x0); bay <= Math.floor(x1 / C.BAY_W) + 1; bay++) {
+        for (const npc of congregation(bay)) {
+          const pose: Pose = { x: npc.x, y: npc.y, dir: 'up', action: 'kneel', t: 0, alpha: 1 };
+          const feet = project(cam, npc.x, npc.y);
+          const box = figureBox(feet[0], feet[1]);
+          const v = vestmentName(npc.vestment);
+          const lit = windowLightAt(glows, npc.x, npc.y);
+          // Shaped like a database row, so that everything below treats it as any other stranger.
+          const row = { priestId: npc.id, x: npc.x, y: npc.y, bay: npc.bay, row: npc.row, half: npc.half, seat: npc.seat, vestment: { tag: npc.vestment }, state: { tag: 'Praying' }, candleId: 0n } as unknown as Priest;
+          kneelers.push({ row, pose, feet, seated: 0, npc, seat: seatKey(npc), key: `n${npc.id}`, v, box: touches(box, whole) ? box : undefined, lit, look: figureLook(v, pose, lit, false) });
+        }
+      }
+    }
+    candlePlaces.clear();
+    lightOn.clear();
+    sceneKey = key;
+  }
+  showNave(true);
+  placeNave(offX - shift * scale, offY, scale, dpr);
 
   const labels = new Map<bigint, string>();
   for (const l of conn.db.viewerLabel.iter()) {
@@ -429,152 +718,223 @@ function frame() {
     }
   }
 
+  // --- who and what is in the nave ---------------------------------------------------------
   const priests: PriestView[] = [];
+  const setDownAt = new Map<bigint, number>();
   for (const p of conn.db.priest.iter()) {
-    const plan = planOf(p, entryY);
+    const plan = planOf(p, entryY, narrow);
+    // A candle's place is kept from when its priest sets off, but it is not on the stand
+    // until that priest kneels there: at the same moment on a narrow screen as on a wide one.
+    const setDown = candleSetDownAt(plan);
+    if (setDown !== undefined) setDownAt.set(p.candleId, setDown);
     const pose = poseAt(plan, t);
     if (pose.action === 'gone') continue;
     const feet = project(cam, pose.x, pose.y);
-    const view: PriestView = { row: p, pose, feet, label: labels.get(p.priestId), seated: seatedAt(plan) };
+    const box = figureBox(feet[0], feet[1]);
+    const view: PriestView = { row: p, pose, feet, label: labels.get(p.priestId), seated: seatedAt(plan), key: `p${p.priestId}`, v: vestmentName(p.vestment.tag), box: touches(box, whole) ? box : undefined };
     priests.push(view);
-    const v: VestmentName = vestmentName(p.vestment.tag);
-    drawables.push({ depth: pose.y, layer: LAYER.priest, x: pose.x, draw: (ctx: CanvasRenderingContext2D) => sprites!.draw(ctx, v, pose, feet[0], feet[1]) });
+    if (!view.box) continue;
+    // The window light on it: the same as last frame's, if it has not moved.
+    let known = lightOn.get(p.priestId);
+    if (!known || known.x !== feet[0] || known.y !== feet[1] || known.kneels !== (pose.action === 'kneel')) {
+      lightOn.set(p.priestId, (known = { x: feet[0], y: feet[1], kneels: pose.action === 'kneel', lit: lightAt(cam, pose, feet) }));
+    }
+    view.lit = known.lit;
   }
+  if (lightOn.size > 4096) lightOn.clear();
 
-  // A candle's place is kept from when its priest sets off, but it is not on the stand
-  // until that priest kneels there.
-  const lighters = new Map<bigint, Action>();
-  for (const p of priests) if (p.row.state.tag === 'Departing' && p.row.candleId !== 0n) lighters.set(p.row.candleId, p.pose.action);
-  // The standing congregation, in every bay in view: not where a real priest has the seat, and
-  // silent where one sits close enough for their prayers to collide.
-  if (CONGREGATION) {
+  // The standing congregation: not where a real priest has the seat, and silent where one sits
+  // close enough for their prayers to collide.
+  if (kneelers.length) {
     const real = priests.filter((p) => p.row.state.tag !== 'Departing');
     const taken = new Set(real.map((p) => seatKey(p.row)));
-    for (let bay = Math.floor(x0 / C.BAY_W) - 1; bay <= Math.floor(x1 / C.BAY_W) + 1; bay++) {
-      for (const npc of congregation(bay)) {
-        if (taken.has(seatKey(npc))) continue;
-        const pose: Pose = { x: npc.x, y: npc.y, dir: 'up', action: 'kneel', t: t / 1000, alpha: 1 };
-        const feet = project(cam, npc.x, npc.y);
-        // Shaped like a database row, so that everything below treats it as any other stranger.
-        const row = { priestId: npc.id, x: npc.x, y: npc.y, bay: npc.bay, row: npc.row, half: npc.half, seat: npc.seat, vestment: { tag: npc.vestment }, state: { tag: 'Praying' }, candleId: 0n } as unknown as Priest;
-        priests.push({ row, pose, feet, seated: 0, npc, silent: real.some((p) => crowds(npc, p.row)) });
-        const v: VestmentName = vestmentName(npc.vestment);
-        drawables.push({ depth: pose.y, layer: LAYER.priest, x: pose.x, draw: (ctx: CanvasRenderingContext2D) => sprites!.draw(ctx, v, pose, feet[0], feet[1]) });
-      }
+    for (const k of kneelers) {
+      if (taken.has(k.seat)) continue;
+      k.silent = real.some((p) => crowds(k.npc, p.row));
+      priests.push(k);
     }
   }
 
-  const candles: (CandleView & { row: Candle; hit: [number, number, number, number] })[] = [];
+  // Every candle, and every place it is drawn: its stand is repeated down its arcade, and
+  // on a narrow screen stands beside the altar too.
+  const candles: CandleRow[] = [];
+  const candlesInView: { c: CandleRow; at: CandlePlace }[] = [];
+  const places = new Map<bigint, CandlePlaces>();
   for (const c of conn.db.candle.iter()) {
-    if (!candleShown(ms(c.litAt), t, lighters.get(c.candleId))) continue;
-    const view: CandleView = {
-      arcade: c.arcade,
-      slot: c.slot,
-      size: c.size.tag.toLowerCase() as CandleName,
-      litAt: ms(c.litAt),
-      expiresAt: ms(c.expiresAt),
-    };
-    const d = candleDrawable(cam, view, t, hovered?.kind === 'candle' && hovered.id === c.candleId);
-    drawables.push(d);
-    candles.push({ ...view, row: c, hit: d.hit });
+    let known = candlePlaces.get(c.candleId);
+    if (!known || !sameCandle(known.view, c)) known = placesOf(c, cam, yMax, whole);
+    places.set(c.candleId, known);
+    if (!candleShown(known.view.litAt, t, setDownAt.get(c.candleId))) continue;
+    candles.push(known.view);
+    for (const at of known.places) candlesInView.push({ c: known.view, at });
   }
+  candlePlaces = places;
 
   // The thurifer processes across the front of the nave, every two minutes at any one place.
   const tn = t + THURIFER_SHIFT_MS;
   const thurifers = thurifersBetween(tn, x0, x1).map((th) => {
     const feet = project(cam, th.x, th.y);
     const pose: Pose = { x: th.x, y: th.y, dir: 'right', action: 'walk', t: t / 1000, alpha: 1 };
-    drawables.push({
-      depth: th.y,
-      layer: LAYER.priest,
-      x: th.x,
-      draw: (ctx: CanvasRenderingContext2D) => void sprites!.drawThurifer(ctx, pose, feet[0], feet[1], { swing: swing(tn) }),
-    });
-    return { ...th, feet };
+    const [hx, hy] = thuriferHand(sprites!, feet[0], feet[1]);
+    const [bx, by] = thuribleBowl(hx, hy, swing(tn));
+    const glow: Light = { x: bx, y: by, ...THURIBLE_LIGHT };
+    const lit = lightAt(cam, pose, feet);
+    const puffs = smokePuffs(cam, th.j, tn);
+    // All it touches: the figure, the thurible on its chains, the light of its coals, its smoke.
+    let box = around(around(figureBox(feet[0], feet[1]), [hx - 9, hy - 2, 19, 13]), lightBox(glow));
+    for (const q of puffs) box = around(box, [q.x - q.r - 1, q.y - q.r - 1, 2 * q.r + 2, 2 * q.r + 2]);
+    return { ...th, feet, pose, glow, lit, puffs, box };
   });
 
-  for (const d of sortDrawables(drawables)) d.draw(bctx);
-  for (const th of thurifers) drawSmoke(bctx, cam, th.j, tn);
-
-  // --- candlelight, coloured shafts, dither ---------------------------------------------
-  const lights: Light[] = fixedLights(cam, x0, x1, yMax);
-  const litFlames: [number, number, number][] = [];
-  for (const c of candles) {
-    if (c.litAt > t) continue;
-    const [fx, fy] = candleFlame(cam, c);
-    lights.push({ x: fx, y: fy, r: 30, power: 0.5 });
-    litFlames.push([fx, fy, c.slot + c.arcade * 40]);
-  }
-  for (const th of thurifers) {
-    const [hx, hy] = thuriferHand(sprites!, th.feet[0], th.feet[1]);
-    const [bx, by] = thuribleBowl(hx, hy, swing(tn));
-    lights.push({ x: bx, y: by, r: 18, power: 0.3 });
-  }
-  applyLighting(bctx, baseW, baseH, lights, AMBIENT);
-  ditherFrame(bctx, baseW, baseH);
-  // The window light never moves: drawn once for each camera, like the floor.
-  if (key !== rayKey) {
-    glows = drawRays(rctx, cam, x0, x1, baseW, baseH);
-    rayKey = key;
-  }
-  applyRays(bctx, rayLayer);
-  // The windows light the side of each figure that faces them: faintly everywhere, and in
-  // the glass colour where it stands in a pool of light.
-  const windowSide = (x: number): Side => (Math.floor(x / C.BAY_W) <= cam.bay ? 'left' : 'right');
+  // --- the nave, painted where it has changed ------------------------------------------------
+  // (Each of these is noted as it looks and where it is; see damage.ts. A thurifer is never
+  // twice the same: its thurible swings and its smoke drifts.)
   for (const p of priests) {
-    sprites!.litSide(bctx, vestmentName(p.row.vestment.tag), p.pose, p.feet[0], p.feet[1], windowSide(p.pose.x), windowLightAt(glows, p.pose.x, p.pose.y));
+    if (p.box) damage.note(p.key, p.look ?? figureLook(p.v, p.pose, p.lit, marked.has(p.row.priestId) && !!p.label), p.box);
   }
-  for (const th of thurifers) {
-    const pose: Pose = { x: th.x, y: th.y, dir: 'right', action: 'walk', t: t / 1000, alpha: 1 };
-    sprites!.litSide(bctx, 'thurifer', pose, th.feet[0], th.feet[1], windowSide(th.x), windowLightAt(glows, th.x, th.y));
+  const pointedAt = (c: CandleRow) => hovered?.kind === 'candle' && hovered.id === c.row.candleId;
+  for (const { c, at } of candlesInView) {
+    damage.note(at.key, t < c.litAt ? (pointedAt(c) ? 'unlit, pointed at' : 'unlit') : pointedAt(c) ? 'pointed at' : '', at.hit);
+    if (c.litAt <= t) damage.note(at.lightKey, '', at.reach);
   }
-  drawFixedFlames(bctx, cam, x0, x1, yMax, t);
-  for (const [fx, fy, seed] of litFlames) drawFlame(bctx, fx, fy, t, seed);
-  // Friends picked out in the key, ringed in crimson after the dither so it stays crimson.
-  for (const p of priests) {
-    if (marked.has(p.row.priestId) && p.label) sprites!.mark(bctx, vestmentName(p.row.vestment.tag), p.pose, p.feet[0], p.feet[1], CRIMSON);
+  for (const th of thurifers) damage.note(`t${th.j}`, String(t), th.box);
+  const changed = damage.changed();
+  const parts = fresh ? 'all' : partsToPaint(changed, sceneW, baseH);
+  if (parts === 'all' || parts.length > 0) {
+    const boxes = parts === 'all' ? [whole] : parts;
+    const inPart = (b: Box | undefined) => !b || boxes.some((r) => touches(r, b));
+    /** Keep what is drawn next to the parts being painted. */
+    const within = (ctx: CanvasRenderingContext2D) => {
+      ctx.save();
+      if (parts === 'all') return;
+      ctx.beginPath();
+      for (const [x, y, w, h] of boxes) ctx.rect(x, y, w, h);
+      ctx.clip();
+    };
+    /** Draw these parts of a canvas the size of the nave's, each in its own place. */
+    const lay = (ctx: CanvasRenderingContext2D, from: HTMLCanvasElement) => {
+      for (const [x, y, w, h] of boxes) ctx.drawImage(from, x, y, w, h, x, y, w, h);
+    };
+
+    // The scene, in grey: the floor, then everything standing on it, from the back.
+    within(bctx);
+    bctx.imageSmoothingEnabled = false;
+    lay(bctx, sctx.canvas);
+    const drawables: Drawable[] = fixtures.filter((d) => inPart(d.box));
+    for (const p of priests) {
+      if (p.box && inPart(p.box)) drawables.push({ depth: p.pose.y, layer: LAYER.priest, x: p.pose.x, draw: (ctx) => sprites!.draw(ctx, p.v, p.pose, p.feet[0], p.feet[1]) });
+    }
+    for (const { c, at } of candlesInView) {
+      if (inPart(at.hit)) drawables.push(candleDrawable(cam, c, t, pointedAt(c), at.spot));
+    }
+    for (const th of thurifers) {
+      if (inPart(th.box)) drawables.push({ depth: th.y, layer: LAYER.priest, x: th.x, draw: (ctx) => void sprites!.drawThurifer(ctx, th.pose, th.feet[0], th.feet[1], { swing: swing(tn) }) });
+    }
+    for (const d of sortDrawables(drawables)) d.draw(bctx);
+    for (const th of thurifers) if (inPart(th.box)) drawSmoke(bctx, th.puffs);
+
+    // Candlelight: each pixel is made as bright as its light. That is the light that never
+    // changes, and whatever burns near this part.
+    const lights: Light[] = [];
+    for (const { c, at } of candlesInView) {
+      if (c.litAt <= t && inPart(at.reach)) lights.push({ x: at.flame[0], y: at.flame[1], ...VOTIVE_LIGHT });
+    }
+    for (const th of thurifers) if (inPart(th.box)) lights.push(th.glow);
+    bctx.globalCompositeOperation = 'multiply';
+    for (const part of boxes) {
+      const [x, y, w, h] = part;
+      const near = lights.filter((s) => touches(lightBox(s), part));
+      if (near.length) {
+        // (Each light is drawn whole, not cut to the part: what it leaves outside the part is
+        // never used, since a part's steady light is always laid afresh first.)
+        light.drawImage(steadyLight.canvas, x, y, w, h, x, y, w, h);
+        addLights(light, near);
+      }
+      bctx.drawImage(near.length ? light.canvas : steadyLight.canvas, x, y, w, h, x, y, w, h);
+    }
+    bctx.restore();
+
+    // The dither, onto the nave.
+    for (const [x, y, w, h] of boxes) {
+      const img = bctx.getImageData(x, y, w, h);
+      ditherPixels(img.data, w, h, x, y);
+      nctx.putImageData(img, x, y);
+    }
+
+    // And over the dither, so that they stay crisp and keep their colour: the window light;
+    // the side of each figure that faces the windows, the left (faintly everywhere, and in the
+    // glass colour where it stands in a pool of light); and the crimson ring round a friend
+    // picked out in the key.
+    within(nctx);
+    nctx.globalCompositeOperation = 'screen';
+    lay(nctx, rctx.canvas);
+    nctx.globalCompositeOperation = 'source-over';
+    for (const p of priests) {
+      if (p.box && inPart(p.box)) sprites!.litSide(nctx, p.v, p.pose, p.feet[0], p.feet[1], WINDOW_SIDE, p.lit);
+    }
+    for (const th of thurifers) {
+      if (inPart(th.box)) sprites!.litSide(nctx, 'thurifer', th.pose, th.feet[0], th.feet[1], WINDOW_SIDE, th.lit);
+    }
+    for (const p of priests) {
+      if (p.box && inPart(p.box) && marked.has(p.row.priestId) && p.label) sprites!.mark(nctx, p.v, p.pose, p.feet[0], p.feet[1], CRIMSON);
+    }
+    nctx.restore();
   }
 
-  dctx.imageSmoothingEnabled = false;
-  dctx.drawImage(base, offX, offY, baseW * scale, baseH * scale);
+  // The flames flicker, so they are not painted into the nave but drawn over it each frame:
+  // each of its pixels as large here as the page makes the nave's.
+  dctx.save();
+  dctx.setTransform(scale, 0, 0, scale, offX - shift * scale, offY);
+  const onScreen = (fx: number) => fx >= shift - 1 && fx <= shift + baseW + 1;
+  for (const [fx, fy, seed] of steadyFlames) if (onScreen(fx)) drawFlame(dctx, fx, fy, t, seed);
+  for (const { c, at } of candlesInView) {
+    if (c.litAt <= t && onScreen(at.flame[0])) drawFlame(dctx, at.flame[0], at.flame[1], t, c.slot + c.arcade * 40);
+  }
+  dctx.restore();
 
   // --- hit testing ------------------------------------------------------------------
+  hitTest = (mx, my) => {
+    if (keyPanel && inside(keyPanel, mx, my)) return { key: keyRows.find((r) => my >= r.rect.y && my < r.rect.y + r.rect.h)?.id };
+    const bx = (mx - offX) / scale + shift;
+    const by = (my - offY) / scale;
+    // A mouse must be on the figure, and takes the one in front. A finger is blunter: it
+    // takes whichever figure it landed nearest.
+    const reach = touch ? (FINGER_REACH_CSS_PX * dpr) / scale : 0;
+    const nearest = <T extends { feet: [number, number] }>(list: T[]): T | undefined => {
+      let best: T | undefined;
+      let d = reach;
+      for (const p of list) {
+        const dp = Math.hypot(bx - p.feet[0], by - (p.feet[1] - HEAD / 2));
+        if (dp <= d) [best, d] = [p, dp];
+      }
+      return best;
+    };
+    const hitP = reach ? nearest(priests) : [...priests].sort((a, b) => b.pose.y - a.pose.y).find((p) => Math.abs(bx - p.feet[0]) <= 7 && by <= p.feet[1] + 1 && by >= p.feet[1] - HEAD);
+    if (hitP) return { on: { kind: 'priest', id: hitP.row.priestId } };
+    const hitT = reach ? nearest(thurifers) : thurifers.find((th) => Math.abs(bx - th.feet[0]) <= 8 && by <= th.feet[1] + 1 && by >= th.feet[1] - HEAD);
+    if (hitT) return { on: { kind: 'thurifer', id: hitT.j } };
+    const within = ([rx, ry, rw, rh]: Box) => bx >= rx && bx <= rx + rw && by >= ry && by <= ry + rh;
+    const hitC = candlesInView.find((s) => within(s.at.hit));
+    if (hitC) return { on: { kind: 'candle', id: hitC.c.row.candleId } };
+    // Wherever an arcade's stand is drawn, it is the one stand.
+    const stand = stands.find((s) => within(s.rect));
+    return stand ? { on: { kind: 'stand', id: stand.arcade } } : {};
+  };
   hovered = undefined;
   keyHover = undefined;
-  const inKey = !!mouse && !!keyPanel && mouse.x >= keyPanel.x && mouse.x <= keyPanel.x + keyPanel.w && mouse.y >= keyPanel.y && mouse.y <= keyPanel.y + keyPanel.h;
-  if (openStand !== undefined) {
-    // The close-up has the mouse: nothing behind it reacts.
-  } else if (mouse && inKey) {
-    keyHover = keyRows.find((r) => mouse!.y >= r.rect.y && mouse!.y < r.rect.y + r.rect.h)?.id;
-  } else if (mouse) {
-    const bx = (mouse.x - offX) / scale;
-    const by = (mouse.y - offY) / scale;
-    const byDepth = [...priests].sort((a, b) => b.pose.y - a.pose.y);
-    const hitP = byDepth.find((p) => Math.abs(bx - p.feet[0]) <= 7 && by <= p.feet[1] + 1 && by >= p.feet[1] - HEAD);
-    const hitT = thurifers.find((th) => Math.abs(bx - th.feet[0]) <= 8 && by <= th.feet[1] + 1 && by >= th.feet[1] - HEAD);
-    if (hitP) hovered = { kind: 'priest', id: hitP.row.priestId };
-    else if (hitT) hovered = { kind: 'thurifer', id: hitT.j };
-    else {
-      const hitC = candles.find((c) => bx >= c.hit[0] && bx <= c.hit[0] + c.hit[2] && by >= c.hit[1] && by <= c.hit[1] + c.hit[3]);
-      if (hitC) hovered = { kind: 'candle', id: hitC.row.candleId };
-      else {
-        for (let a = Math.floor(x0 / C.BAY_W) - 1; a <= Math.floor(x1 / C.BAY_W) + 1; a++) {
-          const [sx, sy, sw, sh] = standRect(cam, a);
-          if (bx >= sx && bx <= sx + sw && by >= sy && by <= sy + sh) hovered = { kind: 'stand', id: a };
-        }
-      }
-    }
-  }
+  // (The close-up has the pointer while it is open: nothing behind it reacts.)
+  if (mouse && openStand === undefined) ({ on: hovered, key: keyHover } = hitTest(mouse.x, mouse.y));
   const hoveredPriest = hovered?.kind === 'priest' ? hovered.id : undefined;
   const clickable = keyHover !== undefined || (hoveredPriest !== undefined && hoveredPriest !== ownId) || hovered?.kind === 'stand' || hovered?.kind === 'candle';
   display.style.cursor = clickable ? 'pointer' : 'default';
 
   // --- words over the scene ------------------------------------------------------------
-  const ownPos = own ? [own.x, own.y] : stream ? [bayCentreX((director.bay ?? 0) * C.BAY_W), C.ROW_Y[0]!] : [grant!.px, C.ROW_Y[0]!];
+  const ownPos = own ? [own.x, own.y] : stream ? [bayCentreX((director.bay ?? 0) * C.BAY_W), C.ROW_Y[0]!] : [lastOwnX ?? grant!.px, C.ROW_Y[0]!];
   const strangers = priests
     .filter((p) => !p.label && p.row.priestId !== ownId && !p.silent)
     .sort((a, b) => Math.abs(a.row.x - ownPos[0]!) + Math.abs(a.row.y - ownPos[1]!) - (Math.abs(b.row.x - ownPos[0]!) + Math.abs(b.row.y - ownPos[1]!)))
-    .slice(0, STRANGER_PRAYERS)
+    // (One fewer on a narrow screen, where the words have less room.)
+    .slice(0, panMax > 0 ? STRANGER_PRAYERS - 1 : STRANGER_PRAYERS)
     .map((p) => p.row.priestId);
 
   // Names: yours always; anyone else's only while hovered, or in crimson once picked out
@@ -593,15 +953,19 @@ function frame() {
             ? 'plain'
             : undefined;
   const tagOrder = (p: PriestView) => (p.row.priestId === ownId ? 0 : p.row.priestId === hoveredPriest ? 1 : 2);
-  const placed: Rect[] = [];
+  // Nothing is written where the key is drawn (it was laid out last frame).
+  const placed: Rect[] = keyPanel ? [keyPanel] : [];
   const tagPx = Math.round(textPx * 0.9);
   for (const p of priests.filter((x) => tagStyle(x)).sort((a, b) => tagOrder(a) - tagOrder(b))) {
-    const [dx, feetY] = toDisplay(p.feet[0], p.feet[1] + 1);
+    const [underX, feetY] = toDisplay(p.feet[0], p.feet[1] + 1);
     const style = tagStyle(p)!;
     // Named for its vestment: "Your friar", "Hildegard's bishop", "a cardinal".
     const kind = vestmentName(p.row.vestment.tag);
     const text = style === 'own' ? `Your ${kind}` : p.label ? `${p.label}'s ${kind}` : `a ${kind}`;
     let dy = feetY + tagPx; // nameTag takes the bottom of the text
+    // Under the priest, or as near as the edge of the screen allows: a side aisle is at the
+    // very edge of a narrow one.
+    const dx = keepOnDisplay(underX, measureTag(dctx, underX, dy, text, tagPx).w, display.width, Math.round(tagPx * 0.3));
     let r = measureTag(dctx, dx, dy, text, tagPx);
     for (let k = 0; k < 4 && placed.some((q) => overlaps(q, r)); k++) {
       dy += tagPx * 1.1;
@@ -612,7 +976,11 @@ function frame() {
   }
 
   // Prayers, a clause at a time, once a priest has sat down: yours, your friends', a
-  // couple of nearby strangers' and whoever is under the mouse.
+  // couple of nearby strangers' and whoever is under the mouse. They are kept off the stands
+  // beside the altar (display px), whose candles they would hide.
+  const altarStands: Rect[] = stands
+    .filter((v) => v.atAltar)
+    .map(({ rect: [rx, ry, rw, rh] }) => ({ x: offX + (rx - shift) * scale, y: offY + ry * scale, w: rw * scale, h: rh * scale }));
   const present = new Set(priests.map((p) => p.row.priestId));
   for (const id of recitals.keys()) if (!present.has(id)) recitals.delete(id);
   const rank = (p: PriestView) => (p.row.priestId === ownId ? 0 : p.row.priestId === hoveredPriest ? 1 : p.label ? 2 : 3);
@@ -637,13 +1005,18 @@ function frame() {
     const px = mine ? textPx : Math.round(textPx * 0.94);
     const [ax, ay] = toDisplay(p.feet[0], p.feet[1] - HEAD);
     const cur = placeLine(dctx, spoken.current.line.text, ax, ay - textPx * 0.25, px, mine);
-    const prev = spoken.previous ? placeLine(dctx, spoken.previous.text, ax, cur.y, px, mine) : undefined;
+    // A line that would be written over a stand beside the altar drops to just beneath it,
+    // close over the kneeling priest's head; and there the line before it does not linger.
+    const stand = altarStands.find((q) => overlaps(q, cur));
+    if (stand) cur.y = stand.y + stand.h + scale;
+    const prev = spoken.previous && !stand ? placeLine(dctx, spoken.previous.text, ax, cur.y, px, mine) : undefined;
     const block = (): Rect => (prev ? { x: Math.min(cur.x, prev.x), y: prev.y, w: Math.max(cur.x + cur.w, prev.x + prev.w) - Math.min(cur.x, prev.x), h: cur.y + cur.h - prev.y } : cur);
-    for (let k = 0; k < 3 && placed.some((q) => overlaps(q, block())); k++) {
+    const taken = (r: Rect) => placed.some((q) => overlaps(q, r)) || altarStands.some((q) => overlaps(q, r));
+    for (let k = 0; k < 3 && taken(block()); k++) {
       cur.y -= cur.h;
       if (prev) prev.y -= cur.h;
     }
-    if (placed.some((q) => overlaps(q, block())) && !mine) continue;
+    if (taken(block()) && !mine) continue;
     placed.push(block());
 
     const voice: TagStyle = mine ? 'own' : marked.has(id) && p.label ? 'marked' : 'plain';
@@ -669,7 +1042,7 @@ function frame() {
         if (p.row.state.tag === 'Departing') notes.push(p.row.candleId !== 0n ? 'going to light a candle' : 'leaving');
         else if (p.seated === undefined || t < p.seated) notes.push('on the way to a pew');
         if (p.silent) notes.push('praying in silence');
-        else notes.push(muted.has(p.row.priestId) ? 'muted · click to unmute' : 'click to mute');
+        else notes.push(muted.has(p.row.priestId) ? `muted · ${touch ? 'tap again' : 'click'} to unmute` : `${touch ? 'tap again' : 'click'} to mute`);
         cursorNote(dctx, mouse.x, mouse.y, notes, notePx);
       }
     } else if (hovered.kind === 'thurifer') {
@@ -696,10 +1069,13 @@ function frame() {
     const mirrored = closeUpMirrored(standFacesLeft(cam, openStand));
     const mx = mouse ? mirrorX((mouse.x - place.x) / place.k, mirrored) : -1;
     const my = mouse ? (mouse.y - place.y) / place.k : -1;
-    const over = onStand.find((c) => {
-      const [hx, hy, hw, hh] = slotHit(c as StandCandle);
-      return mx >= hx && mx <= hx + hw && my >= hy && my <= hy + hh;
-    });
+    // Under a mouse, the candle it is on; under a finger, the nearest one it landed by.
+    const reach = touch ? (FINGER_REACH_CSS_PX * dpr) / place.k : 0;
+    const off = (c: StandCandle) => {
+      const [hx, hy, hw, hh] = slotHit(c);
+      return Math.hypot(Math.max(hx - mx, 0, mx - hx - hw), Math.max(hy - my, 0, my - hy - hh));
+    };
+    const over = mouse ? onStand.filter((c) => off(c) <= reach).sort((a, b) => off(a) - off(b))[0] : undefined;
     dctx.fillStyle = 'rgba(0, 0, 0, 0.62)';
     dctx.fillRect(0, 0, display.width, display.height);
     dctx.imageSmoothingEnabled = false;
@@ -718,7 +1094,7 @@ function frame() {
     const burning = onStand.filter((c) => c.litAt <= t).length;
     const count = onStand.length === 0 ? 'No candles burn here yet.' : `${burning} candle${burning === 1 ? '' : 's'} burning`;
     nameTag(dctx, display.width / 2, place.y - fk - textPx * 0.5, `The votive stand · ${count}`, textPx, 'own', t);
-    nameTag(dctx, display.width / 2, place.y + place.h + fk + textPx * 1.4, 'click outside, or press Esc, to return to the nave', Math.round(textPx * 0.8), 'plain', t);
+    nameTag(dctx, display.width / 2, place.y + place.h + fk + textPx * 1.4, touch ? 'tap outside to return to the nave' : 'click outside, or press Esc, to return to the nave', Math.round(textPx * 0.8), 'plain', t);
     if (over && mouse) {
       const lit = over.litAt <= t;
       const hours = Math.max(0, Math.round((over.expiresAt - t) / 3_600_000));
@@ -759,7 +1135,8 @@ function frame() {
     keyPanel = undefined;
     keyRows = [];
   } else {
-    const drawnKey = drawKey(dctx, keyEntries, Math.round(textPx * 0.85), keyHover);
+    // (At the bottom right on a narrow screen, above the notices: a votive stand has the top right.)
+    const drawnKey = drawKey(dctx, keyEntries, Math.round(textPx * 0.85), keyHover, narrow ? { bottom: display.height - KEY_ABOVE_NOTICES_CSS_PX * dpr } : {});
     keyPanel = drawnKey.panel;
     keyRows = drawnKey.rows;
   }
@@ -781,7 +1158,8 @@ function frame() {
     titleOver(dctx, a, closingTitle, closingSubtitle, Date.now());
     if (a >= 1 && phase === 'closing') {
       phase = 'closed';
-      clearGrant();
+      // (The demo page had no grant, and leaves alone one kept from a real visit.)
+      if (!demo) clearGrant();
     }
   }
   // The livestream's old bay, fading out over the new one.
@@ -797,9 +1175,16 @@ function frame() {
 const SMOKE_EVERY_MS = 140;
 const SMOKE_LIFE_S = 3.6;
 
+interface Puff {
+  x: number;
+  y: number;
+  r: number;
+  alpha: number;
+}
+
 /** Incense smoke: puffs released from the thurible's past positions, rising and fading. */
-function drawSmoke(ctx: CanvasRenderingContext2D, cam: Camera, j: number, t: number) {
-  ctx.save();
+function smokePuffs(cam: Camera, j: number, t: number): Puff[] {
+  const out: Puff[] = [];
   const last = Math.floor(t / SMOKE_EVERY_MS) * SMOKE_EVERY_MS;
   for (let te = last; te > t - SMOKE_LIFE_S * 1000; te -= SMOKE_EVERY_MS) {
     const age = (t - te) / 1000;
@@ -808,13 +1193,18 @@ function drawSmoke(ctx: CanvasRenderingContext2D, cam: Camera, j: number, t: num
     const [bx, by] = thuribleBowl(hx, hy, swing(te));
     const seed = Math.sin(te * 12.9898) * 43758.5453;
     const wobble = Math.sin(te / 300 + age * 2) * age * 1.6;
-    const x = bx + wobble - age * 1.2 + (seed - Math.floor(seed) - 0.5) * 2;
-    const y = by - age * 7.5;
-    const r = 0.8 + age * 1.3;
-    ctx.globalAlpha = 0.32 * (1 - age / SMOKE_LIFE_S);
-    ctx.fillStyle = '#ddd6cb';
+    out.push({ x: bx + wobble - age * 1.2 + (seed - Math.floor(seed) - 0.5) * 2, y: by - age * 7.5, r: 0.8 + age * 1.3, alpha: 0.32 * (1 - age / SMOKE_LIFE_S) });
+  }
+  return out;
+}
+
+function drawSmoke(ctx: CanvasRenderingContext2D, puffs: Puff[]) {
+  ctx.save();
+  ctx.fillStyle = '#ddd6cb';
+  for (const q of puffs) {
+    ctx.globalAlpha = q.alpha;
     ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.arc(q.x, q.y, q.r, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -830,43 +1220,118 @@ function resize() {
   }
 }
 
-// The livestream takes no mouse: nothing is hovered, picked out or opened.
-display.addEventListener('mousemove', (e) => {
-  if (stream) return;
+function inside(r: Rect | undefined, x: number, y: number): boolean {
+  return !!r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
+
+/** Where a pointer is on the display, in its own (device) pixels. */
+function pointAt(e: PointerEvent): { x: number; y: number } {
   const dpr = window.devicePixelRatio || 1;
   const r = display.getBoundingClientRect();
-  mouse = { x: (e.clientX - r.left) * dpr, y: (e.clientY - r.top) * dpr };
-});
-display.addEventListener('mouseleave', () => (mouse = undefined));
-display.addEventListener('click', () => {
-  if (stream) return;
+  return { x: (e.clientX - r.left) * dpr, y: (e.clientY - r.top) * dpr };
+}
+
+/** A click, or a tap of a finger, at a place on the display. */
+function tap(p: { x: number; y: number }) {
+  // After a finger, nothing stays hovered unless the tap leaves it so.
+  const settle = () => {
+    if (touch) mouse = undefined;
+  };
   if (openStand !== undefined) {
-    const inside = mouse && standPanel && mouse.x >= standPanel.x && mouse.x <= standPanel.x + standPanel.w && mouse.y >= standPanel.y && mouse.y <= standPanel.y + standPanel.h;
-    if (!inside) openStand = undefined;
+    // Inside the close-up, a finger shows whose candle it landed on; outside, either closes it.
+    if (!inside(standPanel, p.x, p.y)) {
+      openStand = undefined;
+      settle();
+    } else if (touch) mouse = p;
     return;
   }
-  if (hovered?.kind === 'stand') {
-    openStand = hovered.id;
-    return;
+  const { key, on } = hitTest(p.x, p.y);
+  if (key !== undefined) {
+    if (marked.has(key)) marked.delete(key);
+    else marked.add(key);
+    return settle();
   }
-  if (hovered?.kind === 'candle') {
-    const id = hovered.id;
-    const c = conn?.db.candle.candleId.find(id);
+  if (on?.kind === 'stand') {
+    openStand = on.id;
+    return settle();
+  }
+  if (on?.kind === 'candle') {
+    const c = conn?.db.candle.candleId.find(on.id);
     if (c) openStand = c.arcade;
-    return;
+    return settle();
   }
-  if (keyHover !== undefined) {
-    if (marked.has(keyHover)) marked.delete(keyHover);
-    else marked.add(keyHover);
-    return;
+  if (touch) {
+    // A finger's first tap on a figure is its hover: its name, its prayers and what a second
+    // tap would do. A tap on the floor ends it.
+    const again = on?.kind === 'priest' && hovered?.kind === 'priest' && hovered.id === on.id;
+    mouse = on ? p : undefined;
+    if (!again) return;
   }
-  if (hovered?.kind !== 'priest' || hovered.id === ownId) return;
-  if (muted.has(hovered.id)) muted.delete(hovered.id);
-  else muted.add(hovered.id);
+  if (on?.kind !== 'priest' || on.id === ownId) return;
+  if (muted.has(on.id)) muted.delete(on.id);
+  else muted.add(on.id);
+}
+
+// The livestream takes no pointer: nothing is hovered, picked out, opened or dragged.
+display.addEventListener('pointerdown', (e) => {
+  if (stream || !e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  touch = e.pointerType !== 'mouse';
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, pan, moved: false };
+  try {
+    // So that a drag which leaves the cathedral (over the notices, say) is still followed.
+    display.setPointerCapture(e.pointerId);
+  } catch {
+    // The pointer has already gone.
+  }
+});
+display.addEventListener('pointermove', (e) => {
+  if (stream) return;
+  if (e.pointerType === 'mouse') {
+    touch = false;
+    mouse = pointAt(e);
+  }
+  if (!drag || drag.id !== e.pointerId) return;
+  const dx = e.clientX - drag.x;
+  if (!drag.moved && Math.hypot(dx, e.clientY - drag.y) < TAP_SLOP_CSS_PX) return;
+  drag.moved = true;
+  // A drag looks along the nave, where there is more of it than the screen shows (never from
+  // behind the close-up).
+  if (openStand !== undefined || panMax === 0) return;
+  pan = Math.max(-panMax, Math.min(panMax, drag.pan - (dx * (window.devicePixelRatio || 1)) / lastScale));
+  draggedAt = Date.now();
+  if (touch) mouse = undefined;
+});
+display.addEventListener('pointerup', (e) => {
+  if (!drag || drag.id !== e.pointerId) return;
+  const moved = drag.moved;
+  drag = undefined;
+  if (!moved) tap(pointAt(e));
+});
+display.addEventListener('pointercancel', (e) => {
+  if (drag?.id === e.pointerId) drag = undefined;
+});
+display.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'mouse') mouse = undefined;
 });
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') openStand = undefined;
+});
+
+// A browser may throw away what was on a canvas while its page was out of sight, or when the
+// graphics card is taken from it. The nave is kept from frame to frame, so it is then painted
+// whole again.
+const paintAfresh = () => {
+  sceneKey = '';
+};
+document.addEventListener('visibilitychange', paintAfresh);
+window.addEventListener('pageshow', paintAfresh);
+for (const c of [nave, bctx.canvas, sctx.canvas, steadyLight.canvas, light.canvas, rctx.canvas, lctx.canvas]) c.addEventListener('contextrestored', paintAfresh);
+
+// The demo page is this page with `#demo` after its address. Typed into, or taken out of, the
+// address of a page already open, that changes nothing by itself: so the page is loaded again.
+window.addEventListener('hashchange', () => {
+  if (!stream && demoFromUrl(location.hash) !== demo) location.reload();
 });
 
 setUpNotices();

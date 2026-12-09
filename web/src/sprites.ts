@@ -4,6 +4,7 @@
 
 import type { VestmentName } from '../../shared/constants';
 import { asset } from './base';
+import type { Box } from './damage';
 import type { Dir, Pose } from './motion';
 
 const FRAME = 64;
@@ -39,16 +40,25 @@ export function vestmentName(tag: string): VestmentName {
   return VESTMENTS.includes(v) ? v : 'friar';
 }
 
+/**
+ * Every pixel a figure with its feet at (fx, fy) may touch on the base canvas: its frame, its
+ * outline, and the ring round it when it is picked out.
+ */
+export function figureBox(fx: number, fy: number): Box {
+  const f = FRAME * SPRITE_SCALE;
+  return [Math.round(fx - f / 2) - 2, Math.round(fy - f + 2) - 2, f + 4, f + 4];
+}
+
 export class PriestSprites {
   private sheets = new Map<SheetName, HTMLCanvasElement>();
   /** Each sheet as a flat pale silhouette, drawn offset by a pixel to outline the figure. */
   private outlines = new Map<SheetName, HTMLCanvasElement>();
   /** Silhouettes in the marking colour, made when first needed. */
   private marks = new Map<string, HTMLCanvasElement>();
-  private scratch?: HTMLCanvasElement;
+  private scratch?: CanvasRenderingContext2D;
   /** Edges facing one side (left or right) of every frame, for window light. */
   private rims = new Map<string, HTMLCanvasElement>();
-  private rimScratch?: HTMLCanvasElement;
+  private rimScratch?: CanvasRenderingContext2D;
 
   static async load(base = asset('/sprites')): Promise<PriestSprites> {
     const s = new PriestSprites();
@@ -74,6 +84,18 @@ export class PriestSprites {
 
   hasThuriferSheet(): boolean {
     return this.sheets.has('thurifer') || this.sheets.has('priest');
+  }
+
+  /**
+   * All that a figure's picture depends on besides where it stands: two poses with the same
+   * look are drawn alike. (The viewer paints a figure again only when this changes: damage.ts.)
+   */
+  look(v: VestmentName, pose: Pose): string {
+    if (this.sheets.has(v)) {
+      const [row, col] = frameOf(pose);
+      return `${v}:${row}:${col}:${pose.alpha}`;
+    }
+    return `${v}:${pose.action}:${pose.dir}:${placeholderBob(pose)}:${pose.alpha}`;
   }
 
   /**
@@ -124,10 +146,10 @@ export class PriestSprites {
     const mask = this.rimMask(sheetName, side);
     if (!mask) return;
     const f = FRAME * SPRITE_SCALE;
-    const s = (this.rimScratch ??= document.createElement('canvas'));
-    s.width = f;
-    s.height = f;
-    const sc = s.getContext('2d')!;
+    const sc = (this.rimScratch ??= onCard(f, f));
+    const s = sc.canvas;
+    sc.globalCompositeOperation = 'source-over';
+    sc.clearRect(0, 0, f, f);
     drawFromSheet(sc, mask, pose, f / 2, f - 2); // the frame lands at (0, 0)
     sc.globalCompositeOperation = 'source-in';
     sc.fillStyle = colour;
@@ -146,10 +168,9 @@ export class PriestSprites {
     if (!sheet) return undefined;
     const { width: w, height: h } = sheet;
     const src = sheet.getContext('2d')!.getImageData(0, 0, w, h).data;
-    const m = document.createElement('canvas');
-    m.width = w;
-    m.height = h;
-    const mctx = m.getContext('2d')!;
+    // (On the graphics card, like the canvas the edges are drawn on: they go on after the dither.)
+    const mctx = onCard(w, h);
+    const m = mctx.canvas;
     const out = mctx.createImageData(w, h);
     const f = FRAME * SPRITE_SCALE;
     for (let y = 0; y < h; y++) {
@@ -191,10 +212,10 @@ export class PriestSprites {
       this.marks.set(key, ring);
     }
     const f = FRAME * SPRITE_SCALE;
-    const s = (this.scratch ??= document.createElement('canvas'));
-    s.width = f + 4;
-    s.height = f + 4;
-    const sc = s.getContext('2d')!;
+    const sc = (this.scratch ??= scratch(f + 4, f + 4));
+    const s = sc.canvas;
+    sc.globalCompositeOperation = 'source-over';
+    sc.clearRect(0, 0, f + 4, f + 4);
     // Feet placed so the frame lands at (2, 2) on the scratch canvas.
     const lx = f / 2 + 2;
     const ly = f - 2 + 2;
@@ -248,23 +269,21 @@ export function drawThurible(ctx: CanvasRenderingContext2D, hx: number, hy: numb
   return [px, py + 1];
 }
 
-function drawFromSheet(ctx: CanvasRenderingContext2D, sheet: HTMLCanvasElement, pose: Pose, fx: number, fy: number) {
-  const f = FRAME * SPRITE_SCALE;
-  let row: number;
-  let col: number;
+/** The frame of a sheet a pose is drawn from: its row and its column. */
+function frameOf(pose: Pose): [number, number] {
   switch (pose.action) {
     case 'walk':
-      row = ANIM.walk.row + DIR_ROW[pose.dir];
-      col = 1 + (Math.floor(pose.t * WALK_FPS) % (ANIM.walk.frames - 1));
-      break;
+      return [ANIM.walk.row + DIR_ROW[pose.dir], 1 + (Math.floor(pose.t * WALK_FPS) % (ANIM.walk.frames - 1))];
     case 'light':
-      row = ANIM.thrust.row + DIR_ROW[pose.dir];
-      col = LIGHT_CYCLE[Math.min(LIGHT_CYCLE.length - 1, Math.floor(Math.max(0, pose.t) * 3.5))]!;
-      break;
+      return [ANIM.thrust.row + DIR_ROW[pose.dir], LIGHT_CYCLE[Math.min(LIGHT_CYCLE.length - 1, Math.floor(Math.max(0, pose.t) * 3.5))]!];
     default:
-      row = ANIM.sit.row + DIR_ROW[pose.dir];
-      col = 0;
+      return [ANIM.sit.row + DIR_ROW[pose.dir], 0];
   }
+}
+
+function drawFromSheet(ctx: CanvasRenderingContext2D, sheet: HTMLCanvasElement, pose: Pose, fx: number, fy: number) {
+  const f = FRAME * SPRITE_SCALE;
+  const [row, col] = frameOf(pose);
   // LPC feet sit about 4 px above the bottom of a 64 px frame.
   ctx.drawImage(sheet, col * f, row * f, f, f, Math.round(fx - f / 2), Math.round(fy - f + 2), f, f);
 }
@@ -277,11 +296,16 @@ const PALETTE: Record<SheetName, { robe: string; trim: string; hat?: string }> =
   cardinal: { robe: '#b0161c', trim: '#e9c46a', hat: '#c01820' },
 };
 
+/** How far a placeholder figure is lifted by its step, base px. */
+function placeholderBob(pose: Pose): number {
+  return pose.action === 'walk' ? Math.round(Math.abs(Math.sin(pose.t * WALK_FPS)) * 1) : 0;
+}
+
 /** A small figure in vestment colours: friar's hood and belt, cassocks, scarlet zucchetto. */
 function drawPlaceholder(ctx: CanvasRenderingContext2D, v: SheetName, pose: Pose, fx: number, fy: number) {
   const pal = PALETTE[v];
   const kneeling = pose.action === 'kneel';
-  const bob = pose.action === 'walk' ? Math.round(Math.abs(Math.sin(pose.t * WALK_FPS)) * 1) : 0;
+  const bob = placeholderBob(pose);
   const h = kneeling ? 9 : 13;
   const x = Math.round(fx);
   const y = Math.round(fy) - bob;
@@ -353,15 +377,32 @@ const RING_OFFSETS: [number, number][] = [
 
 /** The sheet's shape filled with one colour. */
 function silhouette(sheet: HTMLCanvasElement, colour: string): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = sheet.width;
-  c.height = sheet.height;
-  const ctx = c.getContext('2d')!;
+  const ctx = scratch(sheet.width, sheet.height);
   ctx.drawImage(sheet, 0, 0);
   ctx.globalCompositeOperation = 'source-in';
   ctx.fillStyle = colour;
-  ctx.fillRect(0, 0, c.width, c.height);
-  return c;
+  ctx.fillRect(0, 0, sheet.width, sheet.height);
+  return ctx.canvas;
+}
+
+/**
+ * A canvas kept in ordinary memory, not on the graphics card. The sheets are drawn from, a
+ * frame at a time, onto the base canvas, which is kept the same way so that it can be read
+ * back for the dither: between two such canvases a frame is simply copied.
+ */
+function scratch(w: number, h: number): CanvasRenderingContext2D {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c.getContext('2d', { willReadFrequently: true })!;
+}
+
+/** An ordinary canvas, which a browser keeps on the graphics card if it can. */
+function onCard(w: number, h: number): CanvasRenderingContext2D {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c.getContext('2d')!;
 }
 
 /** Scale a whole sheet once, averaging pixels, so per-frame draws are 1:1. */
@@ -376,6 +417,7 @@ function downscale(img: HTMLImageElement, scale: number): HTMLCanvasElement {
   // Snap alpha so edges stay crisp after averaging.
   const data = ctx.getImageData(0, 0, c.width, c.height);
   for (let i = 3; i < data.data.length; i += 4) data.data[i] = data.data[i]! >= 96 ? 255 : 0;
-  ctx.putImageData(data, 0, 0);
-  return c;
+  const out = scratch(c.width, c.height);
+  out.putImageData(data, 0, 0);
+  return out.canvas;
 }

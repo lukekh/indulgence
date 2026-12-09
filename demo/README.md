@@ -2,6 +2,8 @@
 
 A scripted, end-to-end run of /indulgence. Every run starts from nothing and cleans up after itself:
 
+(To watch a session in a browser with nothing running at all, open the viewer's demo page: the site's address with `#demo` after it. That one is played by the browser alone, from `web/src/demo.ts`; everything here runs a real cathedral.)
+
 1. Starts a fresh in-memory SpacetimeDB on a free port and publishes `module/` to it.
 2. Builds `web/` and serves it with `vite preview`.
 3. Starts the real gate (`gate/src`), with GitHub replaced by a fake. It seats:
@@ -51,7 +53,7 @@ Most of a run is real time: priests walk at a solemn 1 tile per second, and the 
 
 ## Asset sheets
 
-`npm run assets` draws each asset with the viewer's own code and saves a JPEG sheet of it to `out/assets/`. Each sheet shows the asset in game (candlelit and dithered) above the same thing raw (flat greys, before lighting and the dither), scaled up by whole pixels:
+`npm run assets` draws each asset with the viewer's own code and saves a JPEG sheet of it to `out/assets/`. Each sheet shows the asset in game (candlelit and dithered) above the same thing raw (flat colours, before lighting and the dither), scaled up by whole pixels:
 
 | File | What |
 | --- | --- |
